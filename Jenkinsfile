@@ -24,6 +24,30 @@ def isHubModule(String gitmodules, String repoUrl) {
     }
 }
 
+/**
+ * Return the parent DOI of the first Zenodo record (search API hits) whose
+ * related identifiers point to repoUrl, as created by the Zenodo GitHub
+ * integration (e.g. https://github.com/<org>/<repo>/tree/<tag>), or null.
+ */
+@NonCPS
+def findZenodoParentDoi(hits, String repoUrl) {
+    def target = normalizeRepoUrl(repoUrl)
+    for (hit in (hits instanceof List ? hits : [])) {
+        def parentDoi = hit?.links?.parent_doi
+        def related = hit?.metadata?.related_identifiers
+        if (!(parentDoi instanceof String) || !(related instanceof List)) {
+            continue
+        }
+        for (rel in related) {
+            def identifier = normalizeRepoUrl(String.valueOf(rel?.identifier))
+            if (identifier == target || identifier.startsWith(target + "/")) {
+                return parentDoi
+            }
+        }
+    }
+    return null
+}
+
 /** Return the matching test job path for the current multibranch job. */
 def getTestJobPath(String jobName) {
     def jobPath = jobName.tokenize('/')
@@ -464,19 +488,20 @@ pipeline {
                                 zenodo_api_url = env.ZENODO_API_URL
                                 zenodo_community = env.ZENODO_COMMUNITY
                             }
-                            query = "type:software%20AND ${env.REPO_URL}"
+                            query = "type:software AND \"${env.REPO_URL}\""
                             query = URLEncoder.encode(query, "UTF-8")
 
                             // Search for Zenodo record in Zenodo API
                             response = httpRequest customHeaders: [[name: 'Authorization', value: 'Bearer ' + env.ZENODO_TOKEN]],
                                        httpMode: 'GET',
                                        timeout: 30,
-                                       url: "${zenodo_api_url}/records?size=1&q=${query}"
+                                       url: "${zenodo_api_url}/records?size=10&q=${query}"
                             response = readJSON text: response.content
 
-                            def hits = response?.hits?.hits
-                            if (hits && hits.size() > 0 && hits[0]?.links?.parent_doi) {
-                                zenodoDoi = hits[0].links.parent_doi
+                            // The full-text search can return unrelated records (forks, records
+                            // only mentioning the URL), so only accept one linked to this repository
+                            zenodoDoi = findZenodoParentDoi(response?.hits?.hits, env.REPO_URL)
+                            if (zenodoDoi) {
                                 echo "Found Zenodo DOI: ${zenodoDoi}"
                             } else {
                                 echo "No Zenodo record found for query '${query}'. Skipping DOI update."
