@@ -354,8 +354,12 @@ pipeline {
                                 zenodo_community = env.ZENODO_COMMUNITY
                             }
                             github_api_url = env.REPO_URL.replace("github.com", "api.github.com/repos")
-                            // Get repository ID from GitHub API
-                            repoId = sh (returnStdout: true, script: "curl -s --max-time 10 ${github_api_url} | jq '.id'").trim()
+                            // Get repository ID from GitHub API (authenticated, to avoid anonymous rate limits)
+                            response = httpRequest authentication: 'github-ai4os-hub',
+                                       httpMode: 'GET',
+                                       timeout: 30,
+                                       url: "${github_api_url}"
+                            repoId = readJSON(text: response.content).id
                             // Get webhook URL form GitHub API
                             response = httpRequest authentication: 'github-ai4os-hub',
                                        httpMode: 'GET',
@@ -411,7 +415,10 @@ pipeline {
                             }
                             // Now, retrigger all releases to trigger Zenodo integration
 
-                            repository = sh (returnStdout: true, script: "curl -s --max-time 10 ${github_api_url}").trim()
+                            repository = httpRequest(authentication: 'github-ai4os-hub',
+                                                     httpMode: 'GET',
+                                                     timeout: 30,
+                                                     url: "${github_api_url}").content
 
                             // Get all releases from GitHub API
                             releases = httpRequest authentication: 'github-ai4os-hub',
