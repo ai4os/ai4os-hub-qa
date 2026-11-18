@@ -30,6 +30,8 @@ def curlAndValidate(String curlCmd, String endpoint) {
 
 
 def projectConfig
+// Docker images built in this run; global so post { always } can remove them
+docker_ids = []
 
 pipeline {
     agent {
@@ -694,12 +696,16 @@ pipeline {
     post {
         // Clean after build
         always {
+            script {
+                // Remove locally built images so they do not pile up on the agent
+                docker_ids.each {
+                    sh "docker rmi -f ${it} || true"
+                }
+            }
             cleanWs(cleanWhenNotBuilt: false,
                     deleteDirs: true,
                     disableDeferredWipeout: true,
-                    notFailBuild: true,
-                    patterns: [[pattern: '.gitignore', type: 'INCLUDE'],
-                               [pattern: '.propsfile', type: 'EXCLUDE']])
+                    notFailBuild: true)
         }
     }
 }
