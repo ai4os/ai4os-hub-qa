@@ -542,9 +542,10 @@ pipeline {
                             }
 
                             if (needUpdate) {
-                                // Create a new branch, using shell, append a random suffix based on BUILD_NUMBER + GIT_COMMIT
-                                branchZenodoDoi = "zenodo-doi-${BUILD_NUMBER}-${env.GIT_COMMIT.take(7)}"
-                                sh "git checkout -b ${branchZenodoDoi}"
+                                // Use a fixed branch name so that subsequent builds update the same
+                                // branch (and its open PR) instead of opening a new PR every time
+                                branchZenodoDoi = "zenodo-doi"
+                                sh "git checkout -B ${branchZenodoDoi}"
 
                                 // Setup git user
                                 sh "git config --global user.email 'ai4eosc-support@listas.csic.es'"
@@ -569,7 +570,20 @@ pipeline {
                                 // Push the changes to the repository
                                 withCredentials([
                                     gitUsernamePassword(credentialsId: 'github-ai4os-hub', gitToolName: 'git-tool')]) {
-                                        sh "git push origin ${branchZenodoDoi}"
+                                        // The branch is owned by this pipeline, so it is safe to overwrite it
+                                        sh "git push --force origin ${branchZenodoDoi}"
+                                }
+
+                                // If a PR for this branch is already open, the push above updated it
+                                repoOwner = env.REPO_URL.tokenize('/')[-2]
+                                response = httpRequest authentication: 'github-ai4os-hub',
+                                           httpMode: 'GET',
+                                           timeout: 30,
+                                           url: "${github_api_url}/pulls?state=open&head=${repoOwner}:${branchZenodoDoi}"
+                                openPrs = readJSON text: response.content
+                                if (openPrs.size() > 0) {
+                                    echo "Zenodo DOI PR already open (${openPrs[0].html_url}), updated its branch. Skipping PR creation."
+                                    return
                                 }
 
                                 // Get default branch for repo
@@ -581,15 +595,14 @@ pipeline {
                                 defaultBranch = response["default_branch"]
 
                                 // Now, create a PR using GitHub API
-                                prBody = "This is an automated change.\\n\\nThis pull request includes the Zenodo DOI in the metadata file(s). The obtained Zenodo DOI is ${zenodoDoi}, please verify that this DOI corresponds to your repository, carefully review the changes and, if they are correct, merge the PR."
-                                prTitle = "Add Zenodo DOI to metadata"
-                                prHead = "${branchZenodoDoi}"
-                                pr = """{
-                                    "title": "${prTitle}",
-                                    "head": "${prHead}",
-                                    "base": "${defaultBranch}",
-                                    "body": "${prBody}"
-                                }"""
+                                prBody = "This is an automated change.\n\nThis pull request includes the Zenodo DOI in the metadata file(s). The obtained Zenodo DOI is ${zenodoDoi}, please verify that this DOI corresponds to your repository, carefully review the changes and, if they are correct, merge the PR."
+                                // Let writeJSON do the escaping instead of building the JSON by hand
+                                pr = writeJSON returnText: true, json: [
+                                    title: "Add Zenodo DOI to metadata",
+                                    head: branchZenodoDoi,
+                                    base: defaultBranch,
+                                    body: prBody.toString()
+                                ]
 
                                 // create a PR
                                 try {
