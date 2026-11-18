@@ -174,20 +174,15 @@ pipeline {
 
             stages {
                 stage("Docker: variable initialization") {
-                    environment {
-                        AI4OS_REGISTRY_CREDENTIALS = credentials('AIOS-registry-credentials')
-                    }
                     steps {
                         script {
                             withFolderProperties{
                                 docker_registry = env.AI4OS_REGISTRY
                                 docker_repository = env.AI4OS_REGISTRY_REPOSITORY
+                                // docker.withRegistry() expects a credentials ID, not the secret value
+                                docker_registry_credentials = env.AI4OS_REGISTRY_CREDENTIALS ?: 'AIOS-registry-credentials'
                             }
                             docker_ids = []
-
-                            docker_registry_credentials = env.AI4OS_REGISTRY_CREDENTIALS
-
-                            // Check here if variables exist
                         }
                     }
                 }
