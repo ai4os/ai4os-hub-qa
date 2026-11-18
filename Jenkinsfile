@@ -38,12 +38,17 @@ def getTestJobPath(String jobName) {
  * Errors the build if the status code is not 200 or 201.
  * NOTE: curlCmd must be constructed with single-quoted credential references
  * to prevent unsafe Groovy interpolation of secrets into the shell command.
+ * curlCmd must not write the response to stdout (e.g. no "-i"/"-o"); the
+ * status code is taken from curl's "-w %{http_code}" and the body is kept apart.
  */
 def curlAndValidate(String curlCmd, String endpoint) {
-    def response = sh(returnStdout: true, script: curlCmd).trim()
-    def statusCode = sh(returnStdout: true, script: "echo '${response}' |grep HTTP | awk '{print \$2}'").trim().toInteger()
-    if (statusCode != 200 && statusCode != 201) {
-        error("Returned status code = ${statusCode} when calling ${endpoint}")
+    def bodyFile = ".curl_response_body"
+    def statusCode = sh(returnStdout: true,
+                        script: curlCmd + " -s -o ${bodyFile} -w '%{http_code}'").trim()
+    def body = fileExists(bodyFile) ? readFile(bodyFile) : ""
+    sh "rm -f ${bodyFile}"
+    if (statusCode != "200" && statusCode != "201") {
+        error("Returned status code = ${statusCode} when calling ${endpoint}: ${body}")
     }
 }
 
@@ -603,7 +608,7 @@ pipeline {
                     PAPI_REFRESH_URL = "${AI4OS_PAPI_URL}/v1/catalog/modules/refresh?item_name=${env.REPO_NAME}"
                     // have to use "'" to avoid injection of credentials
                     // see https://www.jenkins.io/doc/book/pipeline/jenkinsfile/#handling-credentials
-                    CURL_PAPI_CALL = "curl -si --max-time 30 -X PUT ${PAPI_REFRESH_URL} -H 'accept: application/json' " +
+                    CURL_PAPI_CALL = "curl --max-time 30 -X PUT ${PAPI_REFRESH_URL} -H 'accept: application/json' " +
                         '-H "Authorization: Bearer $AI4OS_PAPI_SECRET"'
                     curlAndValidate(CURL_PAPI_CALL, PAPI_REFRESH_URL)
                 }
@@ -676,7 +681,7 @@ pipeline {
                     // we have to wrap data with double quotes (--data "...").
                     // But JSON also needs double quotes, so we have to escape them.
                     // That's why the data section looks a bit funky with the \\\"
-                    CURL_PROVENANCE_CALL = "curl -i --max-time 30 " +
+                    CURL_PROVENANCE_CALL = "curl --max-time 30 " +
                         "-X POST '${PROVENANCE_REFRESH_URL}' " +
                         '-H "X-API-KEY: $PROVENANCE_TOKEN" ' +
                         "-H 'Content-Type: application/json' " +
