@@ -673,39 +673,44 @@ pipeline {
                     }
                     PROVENANCE_REFRESH_URL = "${PROVENANCE_URL}/metadata"
 
-                    // We have to use "'" to avoid injection of credentials [1]
+                    // Build the JSON payload with jq from environment variables, so that
+                    // credentials are neither interpolated by Groovy [1] nor able to
+                    // break the JSON/shell quoting (e.g. a '"' or '$' in the password).
                     // [1]: https://www.jenkins.io/doc/book/pipeline/jenkinsfile/#handling-credentials
+                    def payloadFile = ".provenance_payload.json"
+                    try {
+                        sh '''
+                            jq -n \
+                                --arg app "$REPO_NAME" \
+                                --arg branch "$BRANCH_NAME" \
+                                --argjson build "$BUILD_NUMBER" \
+                                --arg user "$MLFLOW_USR" \
+                                --arg password "$MLFLOW_PSW" \
+                                '{
+                                    sources: {
+                                        applicationId: $app,
+                                        jenkinsWorkflow: {
+                                            name: $app,
+                                            group: "AI4OS-hub",
+                                            branch: $branch,
+                                            build: $build
+                                        }
+                                    },
+                                    credentials: {
+                                        mlflow: {username: $user, password: $password}
+                                    }
+                                }' > ''' + payloadFile
 
-                    // In order for variable expansion to happen in bash, the string has
-                    // to be enclosed in double quotes. So to be able to expand MLFLOW_PSW
-                    // we have to wrap data with double quotes (--data "...").
-                    // But JSON also needs double quotes, so we have to escape them.
-                    // That's why the data section looks a bit funky with the \\\"
-                    CURL_PROVENANCE_CALL = "curl --max-time 30 " +
-                        "-X POST '${PROVENANCE_REFRESH_URL}' " +
-                        '-H "X-API-KEY: $PROVENANCE_TOKEN" ' +
-                        "-H 'Content-Type: application/json' " +
-                        "--data \"" +
-                        "{" +
-                        "    \\\"sources\\\": {" +
-                        "      \\\"applicationId\\\": \\\"${env.REPO_NAME}\\\"," +
-                        "      \\\"jenkinsWorkflow\\\": {" +
-                        "         \\\"name\\\": \\\"${env.REPO_NAME}\\\"," +
-                        "         \\\"group\\\": \\\"AI4OS-hub\\\"," +
-                        "         \\\"branch\\\": \\\"${env.BRANCH_NAME}\\\"," +
-                        "         \\\"build\\\": ${env.BUILD_NUMBER}" +
-                        "      }" +
-                        "    }," +
-                        "    \\\"credentials\\\": {" +
-                        "      \\\"mlflow\\\": {" +
-                        "         \\\"username\\\": \\\"${env.MLFLOW_USR}\\\"," +
-                        "         \\\"password\\\": \\\"" + '$MLFLOW_PSW' + "\\\"" +
-                        "      }" +
-                        "    }" +
-                        "}" +
-                        "\""
+                        CURL_PROVENANCE_CALL = "curl --max-time 30 " +
+                            "-X POST '${PROVENANCE_REFRESH_URL}' " +
+                            '-H "X-API-KEY: $PROVENANCE_TOKEN" ' +
+                            "-H 'Content-Type: application/json' " +
+                            "--data @${payloadFile}"
 
-                    curlAndValidate(CURL_PROVENANCE_CALL, PROVENANCE_REFRESH_URL)
+                        curlAndValidate(CURL_PROVENANCE_CALL, PROVENANCE_REFRESH_URL)
+                    } finally {
+                        sh "rm -f ${payloadFile}"
+                    }
                 }
             }
         }
