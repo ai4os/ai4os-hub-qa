@@ -5,6 +5,25 @@ def stripTrailingSlash(String url) {
     return url.endsWith('/') ? url[0..-2] : url
 }
 
+/** Normalize a repository URL for comparison (no ".git", no trailing slash, lowercase). */
+@NonCPS
+def normalizeRepoUrl(String url) {
+    def normalized = url.trim().toLowerCase()
+    normalized = normalized.replaceAll(/\/+$/, '')
+    normalized = normalized.replaceAll(/\.git$/, '')
+    return normalized
+}
+
+/** Return true if repoUrl is listed (exact match) as a submodule url in the given .gitmodules content. */
+@NonCPS
+def isHubModule(String gitmodules, String repoUrl) {
+    def target = normalizeRepoUrl(repoUrl)
+    return gitmodules.readLines().any { line ->
+        def parts = line.split('=', 2)
+        parts.size() == 2 && parts[0].trim() == 'url' && normalizeRepoUrl(parts[1]) == target
+    }
+}
+
 /** Return the matching test job path for the current multibranch job. */
 def getTestJobPath(String jobName) {
     def jobPath = jobName.tokenize('/')
@@ -156,7 +175,7 @@ pipeline {
 
         stage("Docker: build and delivery stage") {
             when {
-                expression {env.MODULES.contains(env.REPO_URL)}
+                expression {isHubModule(env.MODULES, env.REPO_URL)}
 
                 anyOf {
                     branch 'cicd'
@@ -314,7 +333,7 @@ pipeline {
                 timeout(time: 10, unit: 'MINUTES')
             }
             when {
-                expression {env.MODULES.contains(env.REPO_URL)}
+                expression {isHubModule(env.MODULES, env.REPO_URL)}
             }
             environment {
                 ZENODO_TOKEN = credentials('zenodo')
@@ -562,7 +581,7 @@ pipeline {
                 timeout(time: 5, unit: 'MINUTES')
             }
             when {
-                expression {env.MODULES.contains(env.REPO_URL)}
+                expression {isHubModule(env.MODULES, env.REPO_URL)}
                 anyOf {
                     branch 'main'
                     branch 'master'
@@ -596,7 +615,7 @@ pipeline {
                 timeout(time: 15, unit: 'MINUTES')
             }
             when {
-                expression {env.MODULES.contains(env.REPO_URL)}
+                expression {isHubModule(env.MODULES, env.REPO_URL)}
                 not {
                     changeRequest()  // don't trigger OSCAR update from PR
                 }                
@@ -626,7 +645,7 @@ pipeline {
                 timeout(time: 5, unit: 'MINUTES')
             }
             when {
-                expression {env.MODULES.contains(env.REPO_URL)}
+                expression {isHubModule(env.MODULES, env.REPO_URL)}
                 anyOf {
                     branch 'main'
                     branch 'master'
