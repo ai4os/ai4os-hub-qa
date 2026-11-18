@@ -63,7 +63,7 @@ pipeline {
         REPO_NAME = "${REPO_URL.tokenize('/')[-1]}"
         // Get list of AI4OS Hub repositories from "modules-catalog/.gitmodules"
         MODULES_CATALOG_URL = "https://raw.githubusercontent.com/ai4os-hub/modules-catalog/master/.gitmodules"
-        MODULES = sh (returnStdout: true, script: "curl -s ${MODULES_CATALOG_URL}").trim()
+        MODULES = sh (returnStdout: true, script: "curl -sfSL --retry 3 --max-time 30 ${MODULES_CATALOG_URL}").trim()
         METADATA_FILE = "ai4-metadata.yml"
     }
 
