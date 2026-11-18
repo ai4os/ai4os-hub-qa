@@ -427,6 +427,8 @@ pipeline {
                     steps {
                         checkout scm
                         script {
+                            // Must be defined even if no record is found, as it is used in a "when" below
+                            zenodoDoi = null
                             withFolderProperties{
                                 zenodo_api_url = env.ZENODO_API_URL
                                 zenodo_community = env.ZENODO_COMMUNITY
