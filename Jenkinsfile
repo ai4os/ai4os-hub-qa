@@ -547,9 +547,9 @@ pipeline {
                                 branchZenodoDoi = "zenodo-doi"
                                 sh "git checkout -B ${branchZenodoDoi}"
 
-                                // Setup git user
-                                sh "git config --global user.email 'ai4eosc-support@listas.csic.es'"
-                                sh "git config --global user.name 'AI4EOSC Jenkins user'"
+                                // Setup git user (repository-local, do not alter the agent's global config)
+                                sh "git config user.email 'ai4eosc-support@listas.csic.es'"
+                                sh "git config user.name 'AI4EOSC Jenkins user'"
 
                                 // Update zenodoDoi in metadata
                                 meta["links"]["zenodo_doi"] = zenodoDoi
