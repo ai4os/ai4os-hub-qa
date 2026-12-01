@@ -77,7 +77,6 @@ def curlAndValidate(String curlCmd, String endpoint) {
 }
 
 
-def projectConfig
 // Docker images built in this run; global so post { always } can remove them
 docker_ids = []
 
