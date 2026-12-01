@@ -1,2 +1,10 @@
 __pycache__/
 *.py[cod]
+.pytest_cache/
+.mypy_cache/
+.tox/
+dist/
+build/
+*.egg-info/
+.coverage
+htmlcov/
