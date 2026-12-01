@@ -26,6 +26,7 @@ def get_required_env(name: str) -> str:
 
 
 def main() -> None:
+    """Construct the OSCAR client and run the configured service."""
     endpoint = get_required_env("OSCAR_ENDPOINT")
     service_token = get_required_env("OSCAR_SERVICE_TOKEN")
 

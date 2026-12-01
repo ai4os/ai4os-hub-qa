@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - master
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest black flake8 bandit
+      - name: Lint with black
+        run: black --check --diff scripts tests
+      - name: Lint with flake8
+        run: flake8 scripts tests
+      - name: Lint with bandit
+        run: bandit -r scripts
+      - name: Run tests
+        run: pytest tests
+
+  groovy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Lint Jenkinsfile
+        # --failon error: only fail on errors. The pipeline intentionally uses
+        # catch-Exception/empty-catch/throw patterns that the linter reports as
+        # warnings/infos, which should not break the build.
+        run: npx --yes npm-groovy-lint@latest lint Jenkinsfile --failon error
