@@ -296,12 +296,12 @@ pipeline {
                                 // if $jenkinsconstants_file not found or one of base_cpu|gpu_tag is not defined or none of them, build docker image with default params
                                 println("[WARNING] Exception: ${err}")
                                 println("[INFO] Using default parameters for Docker image building. Using ${env.BRANCH_NAME} branch")
-                                image_id = docker.build(image,
-                                                        "--no-cache --force-rm --build-arg branch=${env.BRANCH_NAME} -f ${dockerfile} .")
+                                docker.build(image,
+                                             "--no-cache --force-rm --build-arg branch=${env.BRANCH_NAME} -f ${dockerfile} .")
                             }
                             // build "-cpu" image, if configured
                             if (build_cpu_tag) {
-                                image_id = docker.build(image,
+                                docker.build(image,
                                                         "--no-cache --force-rm --build-arg branch=${env.BRANCH_NAME} --build-arg tag=${base_cpu_tag} -f ${dockerfile} .")
                                 // define additional docker_tag_cpu to mark it as "cpu" version
                                 docker_tag_cpu = (docker_tag == "latest") ? "cpu" : (docker_tag + "-cpu")
@@ -328,7 +328,7 @@ pipeline {
                                 // define additional docker_tag_gpu to mark "gpu" version
                                 docker_tag_gpu = (docker_tag == "latest") ? "gpu" : (docker_tag + "-gpu")
                                 image = docker_repository + "/" + image_name + ":" + docker_tag_gpu
-                                image_id = docker.build(image,
+                                docker.build(image,
                                                         "--no-cache --force-rm --build-arg branch=${env.BRANCH_NAME} --build-arg tag=${base_gpu_tag} -f ${dockerfile} .")
                                 docker_ids.add(image)
                             }
@@ -392,8 +392,11 @@ pipeline {
 
                             content = readJSON text: response.content
 
+                            // Normalize both sides so a trailing-slash mismatch does
+                            // not cause the webhook to be re-enabled on every run
+                            zenodo_api_url = stripTrailingSlash(zenodo_api_url)
                             for (entry in content) {
-                                if (entry.config.url.startsWith(zenodo_api_url)) {
+                                if (stripTrailingSlash(String.valueOf(entry.config.url)).startsWith(zenodo_api_url)) {
                                     println("Zenodo webhook already enabled")
                                     // needZenodoRetrigger stays false; return early to skip enabling
                                     needZenodoRetrigger = false
@@ -423,7 +426,8 @@ pipeline {
                                 zenodo_community = env.ZENODO_COMMUNITY
                             }
 
-                            // Get webhook URL form GitHub API
+                            // Get webhook URL from GitHub API
+                            zenodo_api_url = stripTrailingSlash(zenodo_api_url)
                             response = httpRequest authentication: 'github-ai4os-hub',
                                        httpMode: 'GET',
                                        timeout: 30,
@@ -432,7 +436,7 @@ pipeline {
                             content = readJSON text: response.content
 
                             for (entry in content) {
-                                if (entry.config.url.startsWith(zenodo_api_url)) {
+                                if (stripTrailingSlash(String.valueOf(entry.config.url)).startsWith(zenodo_api_url)) {
                                     println("Zenodo webhook enabled")
                                     hookUrl = entry.config.url
                                 }
@@ -668,7 +672,7 @@ pipeline {
                 expression {isHubModule(env.MODULES, env.REPO_URL)}
                 not {
                     changeRequest()  // don't trigger OSCAR update from PR
-                }                
+                }
             }
             agent {
                 docker {
@@ -681,11 +685,13 @@ pipeline {
 
             steps {
                 dir("_ai4os-hub-qa") {
-                    git branch: "master",
+                    git branch: 'master',
                         url: 'https://github.com/ai4os/ai4os-hub-qa'
                 }
                 withFolderProperties {
-                    sh "./_ai4os-hub-qa/scripts/oscar_update.py"
+                    // Run the script through python3 explicitly; do not rely on
+                    // the executable bit or shebang of an untracked checkout
+                    sh "python3 ./_ai4os-hub-qa/scripts/oscar_update.py"
                 }
             }
         }
