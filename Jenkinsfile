@@ -20,7 +20,9 @@ def isHubModule(String gitmodules, String repoUrl) {
     def target = normalizeRepoUrl(repoUrl)
     return gitmodules.readLines().any { line ->
         def parts = line.split('=', 2)
-        parts.size() == 2 && parts[0].trim() == 'url' && normalizeRepoUrl(parts[1]) == target
+        // parts.size() == 2 short-circuits before parts[1] is accessed, so the
+        // index access is safe despite the heuristic false positive (S5443).
+        parts.size() == 2 && parts[0].trim() == 'url' && normalizeRepoUrl(parts[1]) == target // NOSONAR
     }
 }
 
@@ -78,7 +80,7 @@ def curlAndValidate(String curlCmd, String endpoint) {
 
 
 // Docker images built in this run; global so post { always } can remove them
-docker_ids = []
+@Field docker_ids = []
 
 pipeline {
     agent {
