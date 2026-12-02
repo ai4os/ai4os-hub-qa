@@ -11,7 +11,7 @@ following configuration:
     - To scan the repositories and branches of your choice from Github
     - With the [Folder Properties plugin](https://plugins.jenkins.io/folder-properties/) and following variables:
         - AI4OS_REGISTRY: Registry URL
-        - AI4OS_REGISTRY_CREDENTIALS: Credentials ID in Jenkins
+        - AI4OS_REGISTRY_CREDENTIALS: Credentials ID in Jenkins (defaults to `AIOS-registry-credentials`)
         - AI4OS_REGISTRY_REPOSITORY: Repository for the images
     - To build with the [Remote File](https://plugins.jenkins.io/remote-file/) plugin configured to pull this repo
 - An organization called "AI4OS-Hub-TEST", configured:

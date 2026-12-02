@@ -5,6 +5,51 @@ def stripTrailingSlash(String url) {
     return url.endsWith('/') ? url[0..-2] : url
 }
 
+/** Normalize a repository URL for comparison (no ".git", no trailing slash, lowercase). */
+@NonCPS
+def normalizeRepoUrl(String url) {
+    def normalized = url.trim().toLowerCase()
+    normalized = normalized.replaceAll(/\/+$/, '')
+    normalized = normalized.replaceAll(/\.git$/, '')
+    return normalized
+}
+
+/** Return true if repoUrl is listed (exact match) as a submodule url in the given .gitmodules content. */
+@NonCPS
+def isHubModule(String gitmodules, String repoUrl) {
+    def target = normalizeRepoUrl(repoUrl)
+    return gitmodules.readLines().any { line ->
+        def parts = line.split('=', 2)
+        // parts.size() == 2 short-circuits before parts[1] is accessed, so the
+        // index access is safe despite the heuristic false positive (S5443).
+        parts.size() == 2 && parts[0].trim() == 'url' && normalizeRepoUrl(parts[1]) == target // NOSONAR
+    }
+}
+
+/**
+ * Return the parent DOI of the first Zenodo record (search API hits) whose
+ * related identifiers point to repoUrl, as created by the Zenodo GitHub
+ * integration (e.g. https://github.com/<org>/<repo>/tree/<tag>), or null.
+ */
+@NonCPS
+def findZenodoParentDoi(hits, String repoUrl) {
+    def target = normalizeRepoUrl(repoUrl)
+    for (hit in (hits instanceof List ? hits : [])) {
+        def parentDoi = hit?.links?.parent_doi
+        def related = hit?.metadata?.related_identifiers
+        if (!(parentDoi instanceof String) || !(related instanceof List)) {
+            continue
+        }
+        for (rel in related) {
+            def identifier = normalizeRepoUrl(String.valueOf(rel?.identifier))
+            if (identifier == target || identifier.startsWith(target + "/")) {
+                return parentDoi
+            }
+        }
+    }
+    return null
+}
+
 /** Return the matching test job path for the current multibranch job. */
 def getTestJobPath(String jobName) {
     def jobPath = jobName.tokenize('/')
@@ -19,17 +64,26 @@ def getTestJobPath(String jobName) {
  * Errors the build if the status code is not 200 or 201.
  * NOTE: curlCmd must be constructed with single-quoted credential references
  * to prevent unsafe Groovy interpolation of secrets into the shell command.
+ * curlCmd must not write the response to stdout (e.g. no "-i"/"-o"); the
+ * status code is taken from curl's "-w %{http_code}" and the body is kept apart.
  */
 def curlAndValidate(String curlCmd, String endpoint) {
-    def response = sh(returnStdout: true, script: curlCmd).trim()
-    def statusCode = sh(returnStdout: true, script: "echo '${response}' |grep HTTP | awk '{print \$2}'").trim().toInteger()
-    if (statusCode != 200 && statusCode != 201) {
-        error("Returned status code = ${statusCode} when calling ${endpoint}")
+    def bodyFile = ".curl_response_body"
+    def statusCode = sh(returnStdout: true,
+                        script: curlCmd + " -s -o ${bodyFile} -w '%{http_code}'").trim()
+    def body = fileExists(bodyFile) ? readFile(bodyFile) : ""
+    sh "rm -f ${bodyFile}"
+    if (statusCode != "200" && statusCode != "201") {
+        error("Returned status code = ${statusCode} when calling ${endpoint}: ${body}")
     }
 }
 
 
-def projectConfig
+// Docker images built in this run; global so post { always } can remove them.
+// Kept as a plain script-scope binding: @Field is not usable in a CPS
+// (declarative) pipeline script, and 'def' would not be visible across stages.
+// NOSONAR
+docker_ids = []
 
 pipeline {
     agent {
@@ -42,7 +96,7 @@ pipeline {
         REPO_NAME = "${REPO_URL.tokenize('/')[-1]}"
         // Get list of AI4OS Hub repositories from "modules-catalog/.gitmodules"
         MODULES_CATALOG_URL = "https://raw.githubusercontent.com/ai4os-hub/modules-catalog/master/.gitmodules"
-        MODULES = sh (returnStdout: true, script: "curl -s ${MODULES_CATALOG_URL}").trim()
+        MODULES = sh (returnStdout: true, script: "curl -sfSL --retry 3 --max-time 30 ${MODULES_CATALOG_URL}").trim()
         METADATA_FILE = "ai4-metadata.yml"
     }
 
@@ -154,7 +208,7 @@ pipeline {
 
         stage("Docker: build and delivery stage") {
             when {
-                expression {env.MODULES.contains(env.REPO_URL)}
+                expression {isHubModule(env.MODULES, env.REPO_URL)}
 
                 anyOf {
                     branch 'cicd'
@@ -172,20 +226,15 @@ pipeline {
 
             stages {
                 stage("Docker: variable initialization") {
-                    environment {
-                        AI4OS_REGISTRY_CREDENTIALS = credentials('AIOS-registry-credentials')
-                    }
                     steps {
                         script {
                             withFolderProperties{
                                 docker_registry = env.AI4OS_REGISTRY
                                 docker_repository = env.AI4OS_REGISTRY_REPOSITORY
+                                // docker.withRegistry() expects a credentials ID, not the secret value
+                                docker_registry_credentials = env.AI4OS_REGISTRY_CREDENTIALS ?: 'AIOS-registry-credentials'
                             }
                             docker_ids = []
-
-                            docker_registry_credentials = env.AI4OS_REGISTRY_CREDENTIALS
-
-                            // Check here if variables exist
                         }
                     }
                 }
@@ -251,12 +300,12 @@ pipeline {
                                 // if $jenkinsconstants_file not found or one of base_cpu|gpu_tag is not defined or none of them, build docker image with default params
                                 println("[WARNING] Exception: ${err}")
                                 println("[INFO] Using default parameters for Docker image building. Using ${env.BRANCH_NAME} branch")
-                                image_id = docker.build(image,
-                                                        "--no-cache --force-rm --build-arg branch=${env.BRANCH_NAME} -f ${dockerfile} .")
+                                docker.build(image,
+                                             "--no-cache --force-rm --build-arg branch=${env.BRANCH_NAME} -f ${dockerfile} .")
                             }
                             // build "-cpu" image, if configured
                             if (build_cpu_tag) {
-                                image_id = docker.build(image,
+                                docker.build(image,
                                                         "--no-cache --force-rm --build-arg branch=${env.BRANCH_NAME} --build-arg tag=${base_cpu_tag} -f ${dockerfile} .")
                                 // define additional docker_tag_cpu to mark it as "cpu" version
                                 docker_tag_cpu = (docker_tag == "latest") ? "cpu" : (docker_tag + "-cpu")
@@ -283,7 +332,7 @@ pipeline {
                                 // define additional docker_tag_gpu to mark "gpu" version
                                 docker_tag_gpu = (docker_tag == "latest") ? "gpu" : (docker_tag + "-gpu")
                                 image = docker_repository + "/" + image_name + ":" + docker_tag_gpu
-                                image_id = docker.build(image,
+                                docker.build(image,
                                                         "--no-cache --force-rm --build-arg branch=${env.BRANCH_NAME} --build-arg tag=${base_gpu_tag} -f ${dockerfile} .")
                                 docker_ids.add(image)
                             }
@@ -317,7 +366,7 @@ pipeline {
                 timeout(time: 10, unit: 'MINUTES')
             }
             when {
-                expression {env.MODULES.contains(env.REPO_URL)}
+                expression {isHubModule(env.MODULES, env.REPO_URL)}
             }
             environment {
                 ZENODO_TOKEN = credentials('zenodo')
@@ -333,8 +382,12 @@ pipeline {
                                 zenodo_community = env.ZENODO_COMMUNITY
                             }
                             github_api_url = env.REPO_URL.replace("github.com", "api.github.com/repos")
-                            // Get repository ID from GitHub API
-                            repoId = sh (returnStdout: true, script: "curl -s --max-time 10 ${github_api_url} | jq '.id'").trim()
+                            // Get repository ID from GitHub API (authenticated, to avoid anonymous rate limits)
+                            response = httpRequest authentication: 'github-ai4os-hub',
+                                       httpMode: 'GET',
+                                       timeout: 30,
+                                       url: "${github_api_url}"
+                            repoId = readJSON(text: response.content).id
                             // Get webhook URL form GitHub API
                             response = httpRequest authentication: 'github-ai4os-hub',
                                        httpMode: 'GET',
@@ -343,8 +396,11 @@ pipeline {
 
                             content = readJSON text: response.content
 
+                            // Normalize both sides so a trailing-slash mismatch does
+                            // not cause the webhook to be re-enabled on every run
+                            zenodo_api_url = stripTrailingSlash(zenodo_api_url)
                             for (entry in content) {
-                                if (entry.config.url.startsWith(zenodo_api_url)) {
+                                if (stripTrailingSlash(String.valueOf(entry.config.url)).startsWith(zenodo_api_url)) {
                                     println("Zenodo webhook already enabled")
                                     // needZenodoRetrigger stays false; return early to skip enabling
                                     needZenodoRetrigger = false
@@ -374,7 +430,8 @@ pipeline {
                                 zenodo_community = env.ZENODO_COMMUNITY
                             }
 
-                            // Get webhook URL form GitHub API
+                            // Get webhook URL from GitHub API
+                            zenodo_api_url = stripTrailingSlash(zenodo_api_url)
                             response = httpRequest authentication: 'github-ai4os-hub',
                                        httpMode: 'GET',
                                        timeout: 30,
@@ -383,14 +440,17 @@ pipeline {
                             content = readJSON text: response.content
 
                             for (entry in content) {
-                                if (entry.config.url.startsWith(zenodo_api_url)) {
+                                if (stripTrailingSlash(String.valueOf(entry.config.url)).startsWith(zenodo_api_url)) {
                                     println("Zenodo webhook enabled")
                                     hookUrl = entry.config.url
                                 }
                             }
                             // Now, retrigger all releases to trigger Zenodo integration
 
-                            repository = sh (returnStdout: true, script: "curl -s --max-time 10 ${github_api_url}").trim()
+                            repository = httpRequest(authentication: 'github-ai4os-hub',
+                                                     httpMode: 'GET',
+                                                     timeout: 30,
+                                                     url: "${github_api_url}").content
 
                             // Get all releases from GitHub API
                             releases = httpRequest authentication: 'github-ai4os-hub',
@@ -430,23 +490,26 @@ pipeline {
                     steps {
                         checkout scm
                         script {
+                            // Must be defined even if no record is found, as it is used in a "when" below
+                            zenodoDoi = null
                             withFolderProperties{
                                 zenodo_api_url = env.ZENODO_API_URL
                                 zenodo_community = env.ZENODO_COMMUNITY
                             }
-                            query = "type:software%20AND ${env.REPO_URL}"
+                            query = "type:software AND \"${env.REPO_URL}\""
                             query = URLEncoder.encode(query, "UTF-8")
 
                             // Search for Zenodo record in Zenodo API
                             response = httpRequest customHeaders: [[name: 'Authorization', value: 'Bearer ' + env.ZENODO_TOKEN]],
                                        httpMode: 'GET',
                                        timeout: 30,
-                                       url: "${zenodo_api_url}/records?size=1&q=${query}"
+                                       url: "${zenodo_api_url}/records?size=10&q=${query}"
                             response = readJSON text: response.content
 
-                            def hits = response?.hits?.hits
-                            if (hits && hits.size() > 0 && hits[0]?.links?.parent_doi) {
-                                zenodoDoi = hits[0].links.parent_doi
+                            // The full-text search can return unrelated records (forks, records
+                            // only mentioning the URL), so only accept one linked to this repository
+                            zenodoDoi = findZenodoParentDoi(response?.hits?.hits, env.REPO_URL)
+                            if (zenodoDoi) {
                                 echo "Found Zenodo DOI: ${zenodoDoi}"
                             } else {
                                 echo "No Zenodo record found for query '${query}'. Skipping DOI update."
@@ -487,13 +550,14 @@ pipeline {
                             }
 
                             if (needUpdate) {
-                                // Create a new branch, using shell, append a random suffix based on BUILD_NUMBER + GIT_COMMIT
-                                branchZenodoDoi = "zenodo-doi-${BUILD_NUMBER}-${env.GIT_COMMIT.take(7)}"
-                                sh "git checkout -b ${branchZenodoDoi}"
+                                // Use a fixed branch name so that subsequent builds update the same
+                                // branch (and its open PR) instead of opening a new PR every time
+                                branchZenodoDoi = "zenodo-doi"
+                                sh "git checkout -B ${branchZenodoDoi}"
 
-                                // Setup git user
-                                sh "git config --global user.email 'ai4eosc-support@listas.csic.es'"
-                                sh "git config --global user.name 'AI4EOSC Jenkins user'"
+                                // Setup git user (repository-local, do not alter the agent's global config)
+                                sh "git config user.email 'ai4eosc-support@listas.csic.es'"
+                                sh "git config user.name 'AI4EOSC Jenkins user'"
 
                                 // Update zenodoDoi in metadata
                                 meta["links"]["zenodo_doi"] = zenodoDoi
@@ -514,7 +578,20 @@ pipeline {
                                 // Push the changes to the repository
                                 withCredentials([
                                     gitUsernamePassword(credentialsId: 'github-ai4os-hub', gitToolName: 'git-tool')]) {
-                                        sh "git push origin ${branchZenodoDoi}"
+                                        // The branch is owned by this pipeline, so it is safe to overwrite it
+                                        sh "git push --force origin ${branchZenodoDoi}"
+                                }
+
+                                // If a PR for this branch is already open, the push above updated it
+                                repoOwner = env.REPO_URL.tokenize('/')[-2]
+                                response = httpRequest authentication: 'github-ai4os-hub',
+                                           httpMode: 'GET',
+                                           timeout: 30,
+                                           url: "${github_api_url}/pulls?state=open&head=${repoOwner}:${branchZenodoDoi}"
+                                openPrs = readJSON text: response.content
+                                if (openPrs.size() > 0) {
+                                    echo "Zenodo DOI PR already open (${openPrs[0].html_url}), updated its branch. Skipping PR creation."
+                                    return
                                 }
 
                                 // Get default branch for repo
@@ -526,15 +603,14 @@ pipeline {
                                 defaultBranch = response["default_branch"]
 
                                 // Now, create a PR using GitHub API
-                                prBody = "This is an automated change.\\n\\nThis pull request includes the Zenodo DOI in the metadata file(s). The obtained Zenodo DOI is ${zenodoDoi}, please verify that this DOI corresponds to your repository, carefully review the changes and, if they are correct, merge the PR."
-                                prTitle = "Add Zenodo DOI to metadata"
-                                prHead = "${branchZenodoDoi}"
-                                pr = """{
-                                    "title": "${prTitle}",
-                                    "head": "${prHead}",
-                                    "base": "${defaultBranch}",
-                                    "body": "${prBody}"
-                                }"""
+                                prBody = "This is an automated change.\n\nThis pull request includes the Zenodo DOI in the metadata file(s). The obtained Zenodo DOI is ${zenodoDoi}, please verify that this DOI corresponds to your repository, carefully review the changes and, if they are correct, merge the PR."
+                                // Let writeJSON do the escaping instead of building the JSON by hand
+                                pr = writeJSON returnText: true, json: [
+                                    title: "Add Zenodo DOI to metadata",
+                                    head: branchZenodoDoi,
+                                    base: defaultBranch,
+                                    body: prBody.toString()
+                                ]
 
                                 // create a PR
                                 try {
@@ -563,7 +639,7 @@ pipeline {
                 timeout(time: 5, unit: 'MINUTES')
             }
             when {
-                expression {env.MODULES.contains(env.REPO_URL)}
+                expression {isHubModule(env.MODULES, env.REPO_URL)}
                 anyOf {
                     branch 'main'
                     branch 'master'
@@ -585,7 +661,7 @@ pipeline {
                     PAPI_REFRESH_URL = "${AI4OS_PAPI_URL}/v1/catalog/modules/refresh?item_name=${env.REPO_NAME}"
                     // have to use "'" to avoid injection of credentials
                     // see https://www.jenkins.io/doc/book/pipeline/jenkinsfile/#handling-credentials
-                    CURL_PAPI_CALL = "curl -si --max-time 30 -X PUT ${PAPI_REFRESH_URL} -H 'accept: application/json' " +
+                    CURL_PAPI_CALL = "curl --max-time 30 -X PUT ${PAPI_REFRESH_URL} -H 'accept: application/json' " +
                         '-H "Authorization: Bearer $AI4OS_PAPI_SECRET"'
                     curlAndValidate(CURL_PAPI_CALL, PAPI_REFRESH_URL)
                 }
@@ -597,10 +673,10 @@ pipeline {
                 timeout(time: 15, unit: 'MINUTES')
             }
             when {
-                expression {env.MODULES.contains(env.REPO_URL)}
+                expression {isHubModule(env.MODULES, env.REPO_URL)}
                 not {
                     changeRequest()  // don't trigger OSCAR update from PR
-                }                
+                }
             }
             agent {
                 docker {
@@ -613,11 +689,13 @@ pipeline {
 
             steps {
                 dir("_ai4os-hub-qa") {
-                    git branch: "master",
+                    git branch: 'master',
                         url: 'https://github.com/ai4os/ai4os-hub-qa'
                 }
                 withFolderProperties {
-                    sh "./_ai4os-hub-qa/scripts/oscar_update.py"
+                    // Run the script through python3 explicitly; do not rely on
+                    // the executable bit or shebang of an untracked checkout
+                    sh "python3 ./_ai4os-hub-qa/scripts/oscar_update.py"
                 }
             }
         }
@@ -627,7 +705,7 @@ pipeline {
                 timeout(time: 5, unit: 'MINUTES')
             }
             when {
-                expression {env.MODULES.contains(env.REPO_URL)}
+                expression {isHubModule(env.MODULES, env.REPO_URL)}
                 anyOf {
                     branch 'main'
                     branch 'master'
@@ -650,39 +728,44 @@ pipeline {
                     }
                     PROVENANCE_REFRESH_URL = "${PROVENANCE_URL}/metadata"
 
-                    // We have to use "'" to avoid injection of credentials [1]
+                    // Build the JSON payload with jq from environment variables, so that
+                    // credentials are neither interpolated by Groovy [1] nor able to
+                    // break the JSON/shell quoting (e.g. a '"' or '$' in the password).
                     // [1]: https://www.jenkins.io/doc/book/pipeline/jenkinsfile/#handling-credentials
+                    def payloadFile = ".provenance_payload.json"
+                    try {
+                        sh '''
+                            jq -n \
+                                --arg app "$REPO_NAME" \
+                                --arg branch "$BRANCH_NAME" \
+                                --argjson build "$BUILD_NUMBER" \
+                                --arg user "$MLFLOW_USR" \
+                                --arg password "$MLFLOW_PSW" \
+                                '{
+                                    sources: {
+                                        applicationId: $app,
+                                        jenkinsWorkflow: {
+                                            name: $app,
+                                            group: "AI4OS-hub",
+                                            branch: $branch,
+                                            build: $build
+                                        }
+                                    },
+                                    credentials: {
+                                        mlflow: {username: $user, password: $password}
+                                    }
+                                }' > ''' + payloadFile
 
-                    // In order for variable expansion to happen in bash, the string has
-                    // to be enclosed in double quotes. So to be able to expand MLFLOW_PSW
-                    // we have to wrap data with double quotes (--data "...").
-                    // But JSON also needs double quotes, so we have to escape them.
-                    // That's why the data section looks a bit funky with the \\\"
-                    CURL_PROVENANCE_CALL = "curl -i --max-time 30 " +
-                        "-X POST '${PROVENANCE_REFRESH_URL}' " +
-                        '-H "X-API-KEY: $PROVENANCE_TOKEN" ' +
-                        "-H 'Content-Type: application/json' " +
-                        "--data \"" +
-                        "{" +
-                        "    \\\"sources\\\": {" +
-                        "      \\\"applicationId\\\": \\\"${env.REPO_NAME}\\\"," +
-                        "      \\\"jenkinsWorkflow\\\": {" +
-                        "         \\\"name\\\": \\\"${env.REPO_NAME}\\\"," +
-                        "         \\\"group\\\": \\\"AI4OS-hub\\\"," +
-                        "         \\\"branch\\\": \\\"${env.BRANCH_NAME}\\\"," +
-                        "         \\\"build\\\": ${env.BUILD_NUMBER}" +
-                        "      }" +
-                        "    }," +
-                        "    \\\"credentials\\\": {" +
-                        "      \\\"mlflow\\\": {" +
-                        "         \\\"username\\\": \\\"${env.MLFLOW_USR}\\\"," +
-                        "         \\\"password\\\": \\\"" + '$MLFLOW_PSW' + "\\\"" +
-                        "      }" +
-                        "    }" +
-                        "}" +
-                        "\""
+                        CURL_PROVENANCE_CALL = "curl --max-time 30 " +
+                            "-X POST '${PROVENANCE_REFRESH_URL}' " +
+                            '-H "X-API-KEY: $PROVENANCE_TOKEN" ' +
+                            "-H 'Content-Type: application/json' " +
+                            "--data @${payloadFile}"
 
-                    curlAndValidate(CURL_PROVENANCE_CALL, PROVENANCE_REFRESH_URL)
+                        curlAndValidate(CURL_PROVENANCE_CALL, PROVENANCE_REFRESH_URL)
+                    } finally {
+                        sh "rm -f ${payloadFile}"
+                    }
                 }
             }
         }
@@ -694,12 +777,16 @@ pipeline {
     post {
         // Clean after build
         always {
+            script {
+                // Remove locally built images so they do not pile up on the agent
+                docker_ids.each {
+                    sh "docker rmi -f ${it} || true"
+                }
+            }
             cleanWs(cleanWhenNotBuilt: false,
                     deleteDirs: true,
                     disableDeferredWipeout: true,
-                    notFailBuild: true,
-                    patterns: [[pattern: '.gitignore', type: 'INCLUDE'],
-                               [pattern: '.propsfile', type: 'EXCLUDE']])
+                    notFailBuild: true)
         }
     }
 }

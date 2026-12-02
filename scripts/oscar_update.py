@@ -1,26 +1,48 @@
 #!/usr/bin/env python3
+"""Run the OSCAR update-modules service.
+
+Configuration is read from environment variables so that secrets
+(OSCAR_SERVICE_TOKEN) are not baked into the script or its arguments.
+"""
+
+from __future__ import annotations
 
 import os
+import sys
 
 from oscar_python import client_anon
 
-# READ from env vars
-ENDPOINT = os.environ.get('OSCAR_ENDPOINT', None)
-SERVICE_NAME = os.environ.get('OSCAR_SERVICE_NAME', 'update-modules-service')
-SERVICE_TOKEN = os.environ.get('OSCAR_SERVICE_TOKEN', None)
-METADATA_PATH = os.environ.get('METADATA_PATH', 'metadata.json')
-CLUSTER_ID = os.environ.get('OSCAR_CLUSTER_ID', 'oscar-ai4eosc')
+DEFAULT_SERVICE_NAME = "update-modules-service"
+DEFAULT_CLUSTER_ID = "oscar-ai4eosc"
+DEFAULT_METADATA_PATH = "metadata.json"
 
-if SERVICE_TOKEN is None:
-    raise ValueError("OSCAR_SERVICE_TOKEN is not set")
 
-if ENDPOINT is None:
-    raise ValueError("OSCAR_ENDPOINT is not set")
+def get_required_env(name: str) -> str:
+    """Return the value of *name*, exiting with a clear error if unset."""
+    value = os.environ.get(name)
+    if value is None:
+        sys.exit(f"ERROR: required environment variable {name} is not set")
+    return value
 
-client = client_anon.AnonymousClient({
-    'cluster_id': CLUSTER_ID,
-    'endpoint': ENDPOINT,
-    'ssl': 'true'
-})
 
-client.run_service(SERVICE_NAME, token=SERVICE_TOKEN, input=METADATA_PATH)
+def main() -> None:
+    """Construct the OSCAR client and run the configured service."""
+    endpoint = get_required_env("OSCAR_ENDPOINT")
+    service_token = get_required_env("OSCAR_SERVICE_TOKEN")
+
+    service_name = os.environ.get("OSCAR_SERVICE_NAME", DEFAULT_SERVICE_NAME)
+    metadata_path = os.environ.get("METADATA_PATH", DEFAULT_METADATA_PATH)
+    cluster_id = os.environ.get("OSCAR_CLUSTER_ID", DEFAULT_CLUSTER_ID)
+
+    client = client_anon.AnonymousClient(
+        {
+            "cluster_id": cluster_id,
+            "endpoint": endpoint,
+            "ssl": "true",
+        }
+    )
+    client.run_service(service_name, token=service_token, input=metadata_path)
+
+
+if __name__ == "__main__":
+    main()
