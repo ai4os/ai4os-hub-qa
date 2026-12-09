@@ -780,6 +780,78 @@ pipeline {
             }
         }
 
+        // EVERSE software quality indicators via resqui (report-only).
+        // Port of the steps in BiodataAnalysisGroup/eosc-arena-software-quality-action:
+        // install resqui in an isolated venv, run the 14 default indicators
+        // (RSFC + OpenSSF Scorecard plugins, both docker-run by resqui itself
+        // with pinned images), archive the JSON/Markdown reports. Never fails
+        // the build: failures are reported in the console and the archived
+        // resqui_summary.json/md.
+        stage('Quality: resqui indicators') {
+            options {
+                timeout(time: 30, unit: 'MINUTES')
+            }
+            when {
+                expression {isHubModule(env.MODULES, env.REPO_URL)}
+                not {
+                    changeRequest()  // plugins resolve the repo on GitHub; skip PRs
+                }
+            }
+            agent {
+                docker {
+                    image 'ai4oshub/ci-images:python3.12'
+                    // The stage runs on the 'docker' agent, so docker is
+                    // available for resqui's RSFC and Scorecard plugin containers.
+                }
+            }
+            environment {
+                GITHUB_TOKEN = credentials('github-ai4os-hub')
+                // Pinned like the action's resqui-version input
+                RESQUI_VERSION = 'v0.2.0+biodata.2'
+            }
+            steps {
+                script {
+                    checkout scm
+                    // This repo provides resqui/default.json (the 14-indicator set)
+                    dir("_ai4os-hub-qa") {
+                        git branch: 'staging',
+                            url: 'https://github.com/ai4os/ai4os-hub-qa'
+                    }
+                    def outputDir = "resqui-report"
+                    // Keep the venv outside the workspace: 'checkout scm' may
+                    // clean the workspace between stages.
+                    def venv = "/tmp/resqui-venv-${env.BUILD_NUMBER}"
+                    def resquiBin = "${venv}/bin/resqui"
+
+                    // Install resqui in an isolated venv (never touches the system python)
+                    sh "python3 -m venv ${venv} && " +
+                       "${venv}/bin/python -m pip install --quiet --upgrade pip && " +
+                       "${venv}/bin/python -m pip install --quiet " +
+                       "git+https://github.com/BiodataAnalysisGroup/QualityPipelines.git@${env.RESQUI_VERSION}"
+
+                    // Report-only: run without --fail-on and swallow the exit
+                    // code so the archived reports and console output are kept.
+                    sh "mkdir -p ${outputDir}"
+                    def rc = withEnv(["RESQUI_GITHUB_TOKEN=${env.GITHUB_TOKEN}"]) {
+                        sh(script: "${resquiBin} " +
+                            "-u '${env.REPO_URL}' " +
+                            "-c '${env.WORKSPACE}/_ai4os-hub-qa/resqui/default.json' " +
+                            "-o ${outputDir}/resqui_summary.json " +
+                            "--md ${outputDir}/resqui_summary.md " +
+                            "-t \"\$RESQUI_GITHUB_TOKEN\" || true",
+                           returnStatus: true)
+                    }
+                    if (rc != 0) {
+                        echo "[WARNING] resqui exited with code ${rc}; see console and resqui-report/ for details (report-only, build not failed)"
+                    }
+
+                    archiveArtifacts(artifacts: 'resqui-report/*',
+                                     allowEmptyArchive: true)
+                    sh "rm -rf ${venv}"
+                }
+            }
+        }
+
             } // end parallel
         } // end stage('Post-build tasks')
 
