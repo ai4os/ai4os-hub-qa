@@ -13,11 +13,17 @@ LABEL org.opencontainers.image.source='https://github.com/ai4os/ai4os-hub-qa'
 RUN apt-get update \
     && apt-get install --no-install-recommends -y \
         build-essential \
+        ca-certificates \
         curl \
+        docker-cli \
         git \
         jq \
         wget \
     && rm -rf /var/lib/apt/lists/*
+
+# docker-cli (client only) lets the resqui stage drive the agent's Docker
+# daemon (its RSFC and OpenSSF Scorecard plugins docker-run their tool
+# images). The stage mounts /var/run/docker.sock; see Jenkinsfile.hub.
 
 # QA toolchain for the module 'hub-ci' tox convention (docs/module-tests.md):
 # unpinned tox (>=4) on purpose - modules must not pin an old major.

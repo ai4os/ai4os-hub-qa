@@ -352,8 +352,12 @@ pipeline {
                         agent {
                             docker {
                                 image "${env.CI_IMAGE}"
-                                // The stage runs on the 'docker' agent, so docker is
-                                // available for resqui's RSFC and Scorecard plugin containers.
+                                // resqui's RSFC and Scorecard plugins drive
+                                // the agent's Docker daemon from inside this
+                                // container; docker-cli ships in the image
+                                // (Dockerfile.ci) and the daemon socket is
+                                // mounted below.
+                                args '-v /var/run/docker.sock:/var/run/docker.sock'
                             }
                         }
                         environment {
