@@ -142,12 +142,16 @@ pipeline {
     }
 
     post {
-        always {
-            script {
-                // Remove locally built images so they do not pile up on the agent
-                docker_ids.each {
-                    sh "docker rmi -f ${it} || true"
-                }
+         always {
+             script {
+                 // Remove locally built images so they do not pile up on the agent
+                 def registry_host = (docker_registry ?: '').replaceFirst('^https?://', '').tokenize('/')[0]
+                 docker_ids.each {
+                     sh "docker rmi -f ${it} || true"
+                     if (registry_host) {
+                         sh "docker rmi -f ${registry_host}/${it} || true"
+                     }
+                 }
             }
             cleanWs(cleanWhenNotBuilt: false,
                     deleteDirs: true,
