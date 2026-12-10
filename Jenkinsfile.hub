@@ -141,6 +141,10 @@ pipeline {
                             agent {
                                 docker {
                                     image "${env.CI_IMAGE}"
+                                    // Force re-pull so a rebuilt image (same tag,
+                                    // new digest) is not served from the agent's
+                                    // local Docker cache.
+                                    alwaysPull true
                                 }
                             }
                             steps {
@@ -248,6 +252,10 @@ pipeline {
                         agent {
                             docker {
                                 image "${env.CI_IMAGE}"
+                                // Force re-pull so a rebuilt image (same tag,
+                                // new digest) is not served from the agent's
+                                // local Docker cache.
+                                alwaysPull true
                             }
                         }
                         steps {
@@ -352,6 +360,10 @@ pipeline {
                         agent {
                             docker {
                                 image "${env.CI_IMAGE}"
+                                // Force re-pull so a rebuilt image (same tag,
+                                // new digest) is not served from the agent's
+                                // local Docker cache.
+                                alwaysPull true
                                 // resqui's RSFC and Scorecard plugins drive
                                 // the agent's Docker daemon from inside this
                                 // container; docker-cli ships in the image
@@ -847,6 +859,10 @@ pipeline {
                             agent {
                                 docker {
                                     image "${env.CI_IMAGE}"
+                                    // Force re-pull so a rebuilt image (same tag,
+                                    // new digest) is not served from the agent's
+                                    // local Docker cache.
+                                    alwaysPull true
                                 }
                             }
                             environment {
