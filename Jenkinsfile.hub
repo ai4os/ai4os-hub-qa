@@ -209,11 +209,12 @@ pipeline {
                     }
                 }
 
-                // Let's run the module's own tests (hub-ci tox env) for all repos
                 // Module tests and the EVERSE resqui indicators are independent
                 // (resqui only reads the repository on GitHub), so run them in
-                // parallel to cut wall-clock time.
-                parallel {
+                // parallel to cut wall-clock time. A 'parallel' block must live
+                // inside a stage's 'stages' section, so wrap both in a stage.
+                stage('Tests & quality indicators') {
+                    parallel {
 
                     stage("Tests: hub-ci") {
                         when {
@@ -347,9 +348,10 @@ pipeline {
                                                  allowEmptyArchive: true)
                             }
                         }
-                    }
+                    } // end stage('Quality: resqui indicators')
 
-                } // end parallel (hub-ci + resqui)
+                    } // end parallel
+                } // end stage('Tests & quality indicators')
 
                 stage("Docker: build and delivery stage") {
                     when {
