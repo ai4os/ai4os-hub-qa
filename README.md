@@ -34,11 +34,24 @@ flake8/bandit/mypy/black, ai4-metadata, oscar-python, resqui) by the
 standalone CI-image job (`Jenkinsfile`). Tags follow the master/staging
 split:
 
-- `:latest` — built by the job's `master` branch; **consumed by all module
+- `:latest` — built by the job's `master` branch; **default for all module
   builds and QA stages**.
-- `:staging` — built by the job's `staging` branch; for staging
-  verification only (module jobs keep consuming `:latest`).
+- `:staging` — built by the job's `staging` branch; consumed by the staging
+  QA job, which sets the `CI_IMAGE` environment variable to
+  `ai4oshub/ai4os-hub-qa-ci:staging` (see below). Module jobs keep consuming
+  `:latest`, so a half-baked staging image never affects them.
 - `:<tag>-sha-<short>` — per-commit traceability tag alongside each one.
+
+### Choosing the CI image per job
+
+`Jenkinsfile.hub` uses the `CI_IMAGE` value (full image reference,
+including registry and tag) for all QA stages, defaulting to
+`ai4oshub/ai4os-hub-qa-ci:latest`. To point a job at a different image
+(e.g. the staging QA job), define `CI_IMAGE=ai4oshub/ai4os-hub-qa-ci:staging`
+as a **Folder Properties** variable on that job's folder — the pipeline
+reads it in the `Resolve CI image` stage via `withFolderProperties`
+(Folder Properties variables are not injected as environment variables),
+the same mechanism used for `AI4OS_REGISTRY` and friends.
 
 The image is rebuilt only when `Dockerfile.ci` changed since the last
 successful build, or on a manual build (force-republish). The old

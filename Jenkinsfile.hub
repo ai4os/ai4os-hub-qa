@@ -79,9 +79,35 @@ pipeline {
         MODULES_CATALOG_URL = "https://raw.githubusercontent.com/ai4os-hub/modules-catalog/master/.gitmodules"
         MODULES = sh (returnStdout: true, script: "curl -s ${MODULES_CATALOG_URL}").trim()
         METADATA_FILE = "ai4-metadata.yml"
+        // CI_IMAGE is NOT set here: variables from this block cannot be
+        // overridden later from a script, so the 'Resolve CI image' stage
+        // below sets env.CI_IMAGE instead (folder property or :latest).
     }
 
     stages {
+        // Folder Properties plugin variables are not injected as env vars;
+        // read CI_IMAGE the same way as AI4OS_REGISTRY. Unset -> default
+        // :latest, so a half-baked staging image never affects module jobs.
+        stage('Resolve CI image') {
+            steps {
+                script {
+                    def ciImage = null
+                    withFolderProperties {
+                        ciImage = env.CI_IMAGE
+                    }
+                    if (ciImage) {
+                        echo "Using CI image from folder properties: ${ciImage}"
+                    } else {
+                        ciImage = 'ai4oshub/ai4os-hub-qa-ci:latest'
+                        echo "No CI_IMAGE folder property; using default ${ciImage}"
+                    }
+                    // Set it on env (outside withFolderProperties) so every
+                    // later 'agent { docker { image "${env.CI_IMAGE}" } }' sees it.
+                    env.CI_IMAGE = ciImage
+                }
+            }
+        }
+
         // All stages that only apply to AI4OS Hub modules (repositories
         // listed in modules-catalog/.gitmodules). The QA repo's own
         // master/staging jobs skip this whole block. Inner stages keep
@@ -99,7 +125,7 @@ pipeline {
                         stage('Metadata: metadata V2 validation (YAML)') {
                             agent {
                                 docker {
-                                    image 'ai4oshub/ai4os-hub-qa-ci:latest'
+                                    image "${env.CI_IMAGE}"
                                 }
                             }
                             steps {
@@ -198,7 +224,7 @@ pipeline {
                         }
                         agent {
                             docker {
-                                image 'ai4oshub/ai4os-hub-qa-ci:latest'
+                                image "${env.CI_IMAGE}"
                             }
                         }
                         steps {
@@ -280,7 +306,7 @@ pipeline {
                         }
                         agent {
                             docker {
-                                image 'ai4oshub/ai4os-hub-qa-ci:latest'
+                                image "${env.CI_IMAGE}"
                                 // The stage runs on the 'docker' agent, so docker is
                                 // available for resqui's RSFC and Scorecard plugin containers.
                             }
@@ -770,7 +796,7 @@ pipeline {
                             }
                             agent {
                                 docker {
-                                    image 'ai4oshub/ai4os-hub-qa-ci:latest'
+                                    image "${env.CI_IMAGE}"
                                 }
                             }
                             environment {
