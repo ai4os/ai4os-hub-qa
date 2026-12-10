@@ -1,0 +1,47 @@
+# CI image for the AI4OS hub QA pipeline (ai4os/ai4os-hub-qa).
+#
+# Self-contained replacement for the old ai4os/ci-images python images:
+# built and pushed by the ai4os-hub-qa multibranch job (master branch only)
+# and used by every stage of the hub QA pipeline.
+FROM python:3.14
+
+LABEL org.opencontainers.image.authors='AI4OS <aloga@ifca.unican.es>'
+LABEL org.opencontainers.image.title='ai4os-hub-qa-ci'
+LABEL org.opencontainers.image.description='CI image for the AI4OS hub QA pipeline (metadata validation, module hub-ci tests, OSCAR, EVERSE resqui indicators)'
+LABEL org.opencontainers.image.source='https://github.com/ai4os/ai4os-hub-qa'
+
+RUN apt-get update \
+    && apt-get install --no-install-recommends -y \
+        build-essential \
+        curl \
+        git \
+        jq \
+        wget \
+    && rm -rf /var/lib/apt/lists/*
+
+# QA toolchain for the module 'hub-ci' tox convention (docs/module-tests.md):
+# unpinned tox (>=4) on purpose - modules must not pin an old major.
+RUN pip install --no-cache-dir \
+        tox \
+        pytest \
+        flake8 \
+        bandit \
+        mypy \
+        black \
+        twine \
+        wheel \
+        setuptools \
+        poetry
+
+# Stage-specific tools:
+# - ai4-metadata: 'Metadata: metadata V2 validation' stage
+# - oscar-python / liboidcagent: 'OSCAR: update services' stage
+# - resqui: 'Quality: resqui indicators' stage (EVERSE indicators, pinned)
+RUN pip install --no-cache-dir \
+        ai4-metadata \
+        oscar-python \
+        liboidcagent \
+        'git+https://github.com/BiodataAnalysisGroup/QualityPipelines.git@v0.2.0+biodata.2'
+
+# Default command, keep the container working
+CMD ["/usr/bin/tail", "-f", "/dev/null"]

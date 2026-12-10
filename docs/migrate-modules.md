@@ -30,12 +30,11 @@ static checks + a fast smoke test is enough).
 tox -e hub-ci
 ```
 
-Make sure it passes in the `ai4oshub/ci-images:python3.12` image:
+Make sure it passes in the `ai4oshub/ai4os-hub-qa-ci:latest` image:
 
 ```bash
-docker run --rm -v "$PWD":/work -w /work ai4oshub/ci-images:python3.12 \
-    git config --global --add safe.directory /work && \
-    tox -e hub-ci
+docker run --rm -v "$PWD":/work -w /work ai4oshub/ai4os-hub-qa-ci:latest \
+    bash -c "git config --global --add safe.directory /work && tox -e hub-ci"
 ```
 
 ## 4. Push and check the hub build

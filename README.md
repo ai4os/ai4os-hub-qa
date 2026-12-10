@@ -1,23 +1,48 @@
 # AI4OS Hub QA pipeline
 
-This Jenkins pipeline is intended to do a sanity check on the modules of the
-AI4OS Hub before building container images and pushing them to the
-corresponding registry.
+This repository provides the Jenkins pipelines for the sanity check of the
+AI4OS Hub modules, in two files:
+
+- **`Jenkinsfile.hub`** — the Hub QA pipeline (metadata validation, module
+  tests, module image delivery, post-build integrations). Fetched by the
+  module jobs and the QA branch jobs via the Remote File plugin, which is
+  configured to use this filename.
+- **`Jenkinsfile`** — the standalone CI-image job: builds and publishes the
+  QA CI image (see below).
 
 ## Tests
 
-Module tests run directly in this pipeline (stage `Tests: hub-ci`), inside the
-fixed `ai4oshub/ci-images:python3.12` image, by executing `tox -e hub-ci` in
-the module checkout. JePL (`jenkins-pipeline-library`) and per-module
-`.sqa/` directories are no longer used. Modules follow the convention
-described in [docs/module-tests.md](docs/module-tests.md) and are migrated
-with the checklist in [docs/migrate-modules.md](docs/migrate-modules.md).
+Module tests run directly in the hub pipeline (stage `Tests: hub-ci`),
+inside the self-contained `ai4oshub/ai4os-hub-qa-ci:latest` image (built
+from `Dockerfile.ci` in this repository, Python 3.14), by executing `tox -e
+hub-ci` in the module checkout. JePL (`jenkins-pipeline-library`) and
+per-module `.sqa/` directories are no longer used. Modules follow the
+convention described in [docs/module-tests.md](docs/module-tests.md) and
+are migrated with the checklist in [docs/migrate-modules.md](docs/migrate-modules.md).
 
 Build status produced by the test stage:
 
 - **SUCCESS** — the module has a `tox.ini` with `[testenv:hub-ci]` and it passes.
 - **FAILURE** — the `hub-ci` env failed.
 - **UNSTABLE** — no `tox.ini` / no `[testenv:hub-ci]`.
+
+## CI image
+
+All hub QA stages run in `ai4oshub/ai4os-hub-qa-ci`, built from
+[`Dockerfile.ci`](Dockerfile.ci) in this repository (Python 3.14, tox ≥ 4,
+flake8/bandit/mypy/black, ai4-metadata, oscar-python, resqui) by the
+standalone CI-image job (`Jenkinsfile`). Tags follow the master/staging
+split:
+
+- `:latest` — built by the job's `master` branch; **consumed by all module
+  builds and QA stages**.
+- `:staging` — built by the job's `staging` branch; for staging
+  verification only (module jobs keep consuming `:latest`).
+- `:<tag>-sha-<short>` — per-commit traceability tag alongside each one.
+
+The image is rebuilt only when `Dockerfile.ci` changed since the last
+successful build, or on a manual build (force-republish). The old
+`ai4os/ci-images` python images are deprecated.
 
 ## Jenkins configuration
 

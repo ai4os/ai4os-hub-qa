@@ -1,14 +1,18 @@
 # Module test convention (hub-ci)
 
 The AI4OS hub QA pipeline (`ai4os/ai4os-hub-qa`) runs each module's tests
-directly on the agent, inside the fixed `ai4oshub/ci-images:python3.12` image.
-It no longer uses JePL (`jenkins-pipeline-library`) and does **not** read any
+directly on the agent, inside the self-contained
+`ai4oshub/ai4os-hub-qa-ci:latest` image (built from `Dockerfile.ci` in that
+repository, Python 3.14). It no longer uses JePL
+(`jenkins-pipeline-library`) and does **not** read any
 `.sqa/` directory or user-supplied `docker-compose` files.
 
 ## Requirements
 
 1. **`tox.ini` at the repository root** with a `[testenv:hub-ci]` environment.
-   The hub pipeline runs `tox -e hub-ci` in `ai4oshub/ci-images:python3.12`.
+   The hub pipeline runs `tox -e hub-ci` in `ai4oshub/ai4os-hub-qa-ci:latest`.
+   Do not pin `basepython` in `hub-ci` (the image's Python, 3.14, is used),
+   so the env keeps working when the image is bumped.
 2. The `hub-ci` environment must complete in a few minutes and must not
    require GPU, network access to external model stores, or multi-GB
    downloads. Heavy integration tests belong in a separate env (e.g.
