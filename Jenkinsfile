@@ -5,13 +5,48 @@ def stripTrailingSlash(String url) {
     return url.endsWith('/') ? url[0..-2] : url
 }
 
-/** Return the matching test job path for the current multibranch job. */
-def getTestJobPath(String jobName) {
-    def jobPath = jobName.tokenize('/')
-    if (jobPath.size() < 2) {
-        error("Unexpected JOB_NAME format: ${jobName}")
+@NonCPS
+def normalizeRepoUrl(String url) {
+    def normalized = url.trim().toLowerCase()
+    normalized = normalized.replaceAll(/\/+$/, '')
+    normalized = normalized.replaceAll(/\.git$/, '')
+    return normalized
+}
+
+/** Return true if repoUrl is listed (exact match) as a submodule url in the given .gitmodules content. */
+@NonCPS
+def isHubModule(String gitmodules, String repoUrl) {
+    def target = normalizeRepoUrl(repoUrl)
+    return gitmodules.readLines().any { line ->
+        def parts = line.split('=', 2)
+        // parts.size() == 2 short-circuits before parts[1] is accessed, so the
+        // index access is safe despite the heuristic false positive (S5443).
+        parts.size() == 2 && parts[0].trim() == 'url' && normalizeRepoUrl(parts[1]) == target // NOSONAR
     }
-    return "/AI4OS-Hub-TEST/${jobPath.drop(1).join('/')}"
+}
+
+/**
+ * Return the parent DOI of the first Zenodo record (search API hits) whose
+ * related identifiers point to repoUrl, as created by the Zenodo GitHub
+ * integration (e.g. https://github.com/<org>/<repo>/tree/<tag>), or null.
+ */
+@NonCPS
+def findZenodoParentDoi(hits, String repoUrl) {
+    def target = normalizeRepoUrl(repoUrl)
+    for (hit in (hits instanceof List ? hits : [])) {
+        def parentDoi = hit?.links?.parent_doi
+        def related = hit?.metadata?.related_identifiers
+        if (!(parentDoi instanceof String) || !(related instanceof List)) {
+            continue
+        }
+        for (rel in related) {
+            def identifier = normalizeRepoUrl(String.valueOf(rel?.identifier))
+            if (identifier == target || identifier.startsWith(target + "/")) {
+                return parentDoi
+            }
+        }
+    }
+    return null
 }
 
 /**
@@ -137,17 +172,75 @@ pipeline {
             }
         }
 
-        // Let's run user tests for all repos
-        stage("Tests: user-defined module tests") {
+        // Let's run the module's own tests (hub-ci tox env) for all repos
+        stage("Tests: hub-ci") {
             when {
                 anyOf {
                     expression {needBuild}
                     triggeredBy 'UserIdCause'
                 }
             }
+            agent {
+                docker {
+                    image 'ai4oshub/ci-images:python3.12'
+                }
+            }
             steps {
                 script {
-                    build(job: getTestJobPath(env.JOB_NAME))
+                    checkout scm
+
+                    // --- Detect the hub-ci tox env ---
+                    if (!fileExists("tox.ini")) {
+                        unstable("No tox.ini found: no tests were run for this module. " +
+                                 "Add a [testenv:hub-ci] to your tox.ini so the hub QA pipeline can verify your module " +
+                                 "(see docs/module-tests.md in ai4os/ai4os-hub-qa).")
+                        return
+                    }
+
+                    // Check that a [testenv:hub-ci] section exists in tox.ini
+                    def hasHubCi = sh(script: "grep -c '^\\[testenv:hub-ci\\]' tox.ini", returnStdout: true).trim() == "1"
+                    if (!hasHubCi) {
+                        unstable("tox.ini has no [testenv:hub-ci]: no tests were run for this module. " +
+                                 "Add a [testenv:hub-ci] env (see docs/module-tests.md in ai4os/ai4os-hub-qa).")
+                        return
+                    }
+
+                    // --- Run the module's hub-ci tests ---
+                    // The stage fails if tox fails (the module declares a hub-ci env, so tests must pass).
+                    sh "tox -e hub-ci"
+                }
+            }
+            post {
+                always {
+                    script {
+                        // Publish reports only if the module produced them.
+                        // allowMissing: true keeps the stage green when a
+                        // report is absent (e.g. the env skips coverage).
+                        if (fileExists("flake8.log")) {
+                            recordIssues(enabledForFailure: false,
+                                         tools: [flake8(pattern: 'flake8.log',
+                                                 name: 'PEP8 report',
+                                                 id: "flake8_pylint")])
+                        }
+                        if (fileExists("htmlcov/index.html")) {
+                            publishHTML(allowMissing: true,
+                                     alwaysLinkToLastBuild: false,
+                                     keepAll: true,
+                                     reportDir: "htmlcov",
+                                     reportFiles: 'index.html',
+                                     reportName: 'Coverage report',
+                                     reportTitles: '')
+                        }
+                        if (fileExists("bandit/index.html")) {
+                            publishHTML(allowMissing: true,
+                                     alwaysLinkToLastBuild: false,
+                                     keepAll: true,
+                                     reportDir: "bandit",
+                                     reportFiles: 'index.html',
+                                     reportName: 'Bandit report',
+                                     reportTitles: '')
+                        }
+                    }
                 }
             }
         }
