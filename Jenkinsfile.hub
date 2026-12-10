@@ -341,13 +341,15 @@ pipeline {
                     }
 
                     // EVERSE software quality indicators via resqui (report-only).
-                    // Port of the steps in BiodataAnalysisGroup/eosc-arena-software-quality-action:
-                    // resqui is preinstalled in the CI image (Dockerfile.ci); this
-                    // stage runs the 14 default indicators (RSFC + OpenSSF Scorecard
-                    // plugins, both docker-run by resqui itself with pinned images)
-                    // and archives the JSON/Markdown reports. Never fails the build:
-                    // failures are reported in the console and the archived
-                    // resqui_summary.json/md.
+                    // Port of BiodataAnalysisGroup/eosc-arena-software-quality-action
+                    // (scripts/run-resqui.sh): resqui is preinstalled in the CI image
+                    // (Dockerfile.ci, pinned to the action's resqui-version) and is
+                    // run from the module checkout, like the action, so the built
+                    // commit is assessed. Config: the module's own .resqui.json if
+                    // present (the action's 'config' input), else this repo's
+                    // resqui/default.json (the action's bundled default). Never fails
+                    // the build: results are in the console and the archived
+                    // resqui-report/resqui_summary.{json,md}.
                     stage('Quality: resqui indicators') {
                         options {
                             timeout(time: 30, unit: 'MINUTES')
@@ -357,55 +359,76 @@ pipeline {
                                 changeRequest()  // plugins resolve the repo on GitHub; skip PRs
                             }
                         }
+                        // Plain node agent: the docker socket's group id can differ
+                        // between agents, so it is read on the node first and the
+                        // CI container is then started by hand with that group.
                         agent {
-                            docker {
-                                image "${env.CI_IMAGE}"
-                                // Force re-pull so a rebuilt image (same tag,
-                                // new digest) is not served from the agent's
-                                // local Docker cache.
-                                alwaysPull true
-                                // resqui's RSFC and Scorecard plugins drive
-                                // the agent's Docker daemon from inside this
-                                // container; docker-cli ships in the image
-                                // (Dockerfile.ci) and the daemon socket is
-                                // mounted below.
-                                args '-v /var/run/docker.sock:/var/run/docker.sock'
-                            }
+                            label 'docker'
                         }
                         environment {
+                            // Username/password credential: credentials() sets
+                            // GITHUB_TOKEN to "user:password"; the token itself is
+                            // in GITHUB_TOKEN_PSW.
                             GITHUB_TOKEN = credentials('github-ai4os-hub')
-                            // resqui is installed in the CI image (Dockerfile.ci),
-                            // pinned to the EVERSE action's resqui-version ref.
                         }
                         steps {
                             script {
+                                // resqui's RSFC and Scorecard plugins drive the agent's
+                                // Docker daemon from inside the CI container: mount the
+                                // socket and add the socket's group so the container
+                                // user (Jenkins' uid:gid) may use it.
+                                def dockerGid = sh(returnStdout: true,
+                                                   script: 'stat -c %g /var/run/docker.sock').trim()
+                                def ciImage = docker.image(env.CI_IMAGE)
+                                // Force re-pull so a rebuilt image (same tag, new digest)
+                                // is not served from the agent's local Docker cache.
+                                ciImage.pull()
+                                ciImage.inside("-v /var/run/docker.sock:/var/run/docker.sock --group-add ${dockerGid}") {
                                 checkout scm
-                                // This repo provides resqui/default.json (the 14-indicator set)
+
+                                // Default indicator set (the action's configurations/default.json)
                                 dir("_ai4os-hub-qa") {
                                     git branch: 'staging',
                                         url: 'https://github.com/ai4os/ai4os-hub-qa'
                                 }
-                                def outputDir = "resqui-report"
-                                def resquiBin = "resqui"
+                                def resquiConfig = fileExists('.resqui.json') ?
+                                    "${env.WORKSPACE}/.resqui.json" :
+                                    "${env.WORKSPACE}/_ai4os-hub-qa/resqui/default.json"
+                                echo "resqui configuration: ${resquiConfig}"
 
-                                // Report-only: run without --fail-on and swallow the exit
-                                // code so the archived reports and console output are kept.
-                                sh "mkdir -p ${outputDir}"
-                                def rc = withEnv(["RESQUI_GITHUB_TOKEN=${env.GITHUB_TOKEN}"]) {
-                                    sh(script: "${resquiBin} " +
-                                        "-u '${env.REPO_URL}' " +
-                                        "-c '${env.WORKSPACE}/_ai4os-hub-qa/resqui/default.json' " +
-                                        "-o ${outputDir}/resqui_summary.json " +
-                                        "--md ${outputDir}/resqui_summary.md " +
-                                        "-t \"\$RESQUI_GITHUB_TOKEN\" || true",
-                                       returnStatus: true)
+                                // Docker-outside-of-Docker: RSFC writes its report to a
+                                // temp dir that resqui bind-mounts into the RSFC
+                                // container. The mount source is resolved by the agent's
+                                // daemon on the HOST, so a temp dir under the CI
+                                // container's private /tmp ends up as an empty host dir
+                                // and resqui reports "RSFC did not generate the expected
+                                // assessment file" for every RSFC indicator. Keep the
+                                // temp dirs in the workspace, which docker.inside()
+                                // mounts at the same path on the host and in the
+                                // container.
+                                def resquiTmp = "${env.WORKSPACE}/.resqui-tmp"
+
+                                // Report-only: no --fail-on, the exit code only warns.
+                                def rc = withEnv(["RESQUI_CONFIG=${resquiConfig}",
+                                                  "TMPDIR=${resquiTmp}"]) {
+                                    // Single-quoted: the token is expanded by the shell,
+                                    // never interpolated by Groovy.
+                                    sh(script: '''
+                                        mkdir -p "$TMPDIR" resqui-report
+                                        resqui -c "$RESQUI_CONFIG" \
+                                               -o resqui-report/resqui_summary.json \
+                                               --md resqui-report/resqui_summary.md \
+                                               -t "$GITHUB_TOKEN_PSW"
+                                    ''', returnStatus: true)
                                 }
+                                sh "rm -rf '${resquiTmp}' || true"
                                 if (rc != 0) {
-                                    echo "[WARNING] resqui exited with code ${rc}; see console and resqui-report/ for details (report-only, build not failed)"
+                                    echo "[WARNING] resqui exited with code ${rc}; see the console and resqui-report/ (report-only, build not failed)"
                                 }
 
                                 archiveArtifacts(artifacts: 'resqui-report/*',
                                                  allowEmptyArchive: true)
+                                } // end ciImage.inside
                             }
                         }
                     } // end stage('Quality: resqui indicators')
