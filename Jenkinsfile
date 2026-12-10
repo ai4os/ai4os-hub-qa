@@ -82,6 +82,17 @@ pipeline {
     }
 
     stages {
+        // All stages that only apply to AI4OS Hub modules (repositories
+        // listed in modules-catalog/.gitmodules). The QA repo's own
+        // master/staging jobs skip this whole block. Inner stages keep
+        // their own finer-grained 'when' conditions (branch, needBuild, PR).
+        stage('Module QA (hub modules only)') {
+            when {
+                expression {isHubModule(env.MODULES, env.REPO_URL)}
+            }
+
+            stages {
+
         stage('Metadata: AI4OS QA stage') {
             parallel {
 
@@ -247,8 +258,6 @@ pipeline {
 
         stage("Docker: build and delivery stage") {
             when {
-                expression {env.MODULES.contains(env.REPO_URL)}
-
                 anyOf {
                     branch 'cicd'
                     branch 'main'
@@ -408,9 +417,6 @@ pipeline {
         stage('Zenodo: integration stage') {
             options {
                 timeout(time: 10, unit: 'MINUTES')
-            }
-            when {
-                expression {env.MODULES.contains(env.REPO_URL)}
             }
             environment {
                 ZENODO_TOKEN = credentials('zenodo')
@@ -656,7 +662,6 @@ pipeline {
                 timeout(time: 5, unit: 'MINUTES')
             }
             when {
-                expression {env.MODULES.contains(env.REPO_URL)}
                 anyOf {
                     branch 'main'
                     branch 'master'
@@ -690,7 +695,6 @@ pipeline {
                 timeout(time: 15, unit: 'MINUTES')
             }
             when {
-                expression {env.MODULES.contains(env.REPO_URL)}
                 not {
                     changeRequest()  // don't trigger OSCAR update from PR
                 }                
@@ -720,7 +724,6 @@ pipeline {
                 timeout(time: 5, unit: 'MINUTES')
             }
             when {
-                expression {env.MODULES.contains(env.REPO_URL)}
                 anyOf {
                     branch 'main'
                     branch 'master'
@@ -792,7 +795,6 @@ pipeline {
                 timeout(time: 30, unit: 'MINUTES')
             }
             when {
-                expression {isHubModule(env.MODULES, env.REPO_URL)}
                 not {
                     changeRequest()  // plugins resolve the repo on GitHub; skip PRs
                 }
@@ -854,6 +856,9 @@ pipeline {
 
             } // end parallel
         } // end stage('Post-build tasks')
+
+            } // end nested stages
+        } // end stage('Module QA (hub modules only)')
 
     }
     post {
