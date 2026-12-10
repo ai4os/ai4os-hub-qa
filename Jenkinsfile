@@ -13,11 +13,16 @@
 //   - plus a :<tag>-sha-<short> traceability tag each time.
 //
 // The image is only built when Dockerfile.ci changed since the last
-// successful build, or when the build is manual (BUILD_CAUSE contains
-// UserIdCause) - the latter doubles as the force-republish path.
+// successful build, or when the build is started by hand (Build Now,
+// Rebuild or Replay, matched with the declarative `triggeredBy`
+// condition) - the latter doubles as the force-republish path.
 //
 // Folder Properties plugin variables required (same as the module jobs):
-//   AI4OS_REGISTRY, AI4OS_REGISTRY_CREDENTIALS (default: AIOS-registry-credentials)
+//   AI4OS_REGISTRY             registry URL, used for docker.withRegistry
+//   AI4OS_REGISTRY_REPOSITORY  repository prefix for the image name
+// Registry credentials come from the Jenkins credential
+// 'AIOS-registry-credentials', bound with credentials() as in
+// Jenkinsfile.hub (not from a folder property).
 
 docker_ids = []
 
@@ -40,23 +45,26 @@ pipeline {
 
     stages {
         stage('Docker: variable initialization') {
+            environment {
+                AI4OS_REGISTRY_CREDENTIALS = credentials('AIOS-registry-credentials')
+            }
             steps {
                 script {
                     withFolderProperties {
                         docker_registry = env.AI4OS_REGISTRY
                         docker_repository = env.AI4OS_REGISTRY_REPOSITORY
                     }
-                    docker_registry_credentials = env.AI4OS_REGISTRY_CREDENTIALS ?: 'AIOS-registry-credentials'
+                    docker_registry_credentials = env.AI4OS_REGISTRY_CREDENTIALS
                     docker_ids = []
                     ciImageChanged = false
                 }
             }
         }
 
-        // Force-republish path: a manual build (Build Now) always rebuilds
-        // and pushes the image. triggeredBy is the declarative built-in
-        // condition for hudson.model.Cause$UserIdCause - reliable, unlike
-        // Groovy cause inspection inside the sandbox.
+        // Force-republish path: a build started by hand (Build Now, Rebuild
+        // or Replay) always rebuilds and pushes the image. triggeredBy is the
+        // declarative built-in cause condition - reliable, unlike Groovy
+        // cause inspection inside the sandbox.
         stage('Docker: CI image build (manual)') {
             when {
                 anyOf {
