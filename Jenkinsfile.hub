@@ -5,6 +5,21 @@ def stripTrailingSlash(String url) {
     return url.endsWith('/') ? url[0..-2] : url
 }
 
+/**
+ * Return the matching AI4OS-Hub-TEST child job path for the current
+ * multibranch job. The old JePL convention was
+ * /AI4OS-Hub-TEST/<repo>/<branch>; we keep using it until every module
+ * declares a [testenv:hub-ci] tox env and can run inline (see
+ * docs/module-tests.md in ai4os/ai4os-hub-qa).
+ */
+def getTestJobPath(String jobName) {
+    def jobPath = jobName.tokenize('/')
+    if (jobPath.size() < 2) {
+        error("Unexpected JOB_NAME format: ${jobName}")
+    }
+    return "/AI4OS-Hub-TEST/${jobPath.drop(1).join('/')}"
+}
+
 @NonCPS
 def normalizeRepoUrl(String url) {
     def normalized = url.trim().toLowerCase()
@@ -216,6 +231,13 @@ pipeline {
                 stage('Tests & quality indicators') {
                     parallel {
 
+                    // New (target) test path: run the module's own [testenv:hub-ci]
+                    // tox env inline in the CI image. If the module has not been
+                    // migrated yet (no tox.ini or no [testenv:hub-ci] section) the
+                    // stage warns (unstable) and skips, so the build is not failed
+                    // by the absence of the new convention during the transition.
+                    // Once every module declares [testenv:hub-ci] this stage is the
+                    // only test stage and the legacy one below is retired.
                     stage("Tests: hub-ci") {
                         when {
                             anyOf {
@@ -234,22 +256,24 @@ pipeline {
 
                                 // --- Detect the hub-ci tox env ---
                                 if (!fileExists("tox.ini")) {
-                                    unstable("No tox.ini found: no tests were run for this module. " +
-                                             "Add a [testenv:hub-ci] to your tox.ini so the hub QA pipeline can verify your module " +
-                                             "(see docs/module-tests.md in ai4os/ai4os-hub-qa).")
+                                    unstable("No tox.ini found: this module has not been migrated to the hub-ci tox convention yet. " +
+                                             "Skipping inline tests; the legacy AI4OS-Hub-TEST child job runs in parallel. " +
+                                             "See docs/module-tests.md in ai4os/ai4os-hub-qa to migrate (add a [testenv:hub-ci] env).")
                                     return
                                 }
 
-                                // Check that a [testenv:hub-ci] section exists in tox.ini
-                                def hasHubCi = sh(script: "grep -c '^\\[testenv:hub-ci\\]' tox.ini", returnStdout: true).trim() == "1"
+                                def hasHubCi = sh(script: "grep -c '^\\[testenv:hub-ci\\]' tox.ini || true",
+                                                   returnStdout: true).trim() == "1"
                                 if (!hasHubCi) {
-                                    unstable("tox.ini has no [testenv:hub-ci]: no tests were run for this module. " +
-                                             "Add a [testenv:hub-ci] env (see docs/module-tests.md in ai4os/ai4os-hub-qa).")
+                                    unstable("tox.ini has no [testenv:hub-ci]: this module has not been migrated to the hub-ci tox convention yet. " +
+                                             "Skipping inline tests; the legacy AI4OS-Hub-TEST child job runs in parallel. " +
+                                             "See docs/module-tests.md in ai4os/ai4os-hub-qa to migrate (add a [testenv:hub-ci] env).")
                                     return
                                 }
 
-                                // --- Run the module's hub-ci tests ---
-                                // The stage fails if tox fails (the module declares a hub-ci env, so tests must pass).
+                                // Migrated module: the stage fails if tox fails
+                                // (the module declares a hub-ci env, so tests must pass).
+                                echo "Module declares [testenv:hub-ci]; running 'tox -e hub-ci' inline."
                                 sh "tox -e hub-ci"
                             }
                         }
@@ -284,6 +308,26 @@ pipeline {
                                                  reportTitles: '')
                                     }
                                 }
+                            }
+                        }
+                    }
+
+                    // Legacy (current) test path: trigger the JePL
+                    // AI4OS-Hub-TEST child job for every module during the
+                    // transition, in parallel with the hub-ci stage and resqui.
+                    // Retire this stage (and the AI4OS-Hub-TEST folder) once
+                    // every module declares a [testenv:hub-ci] env.
+                    stage("Tests: legacy AI4OS-Hub-TEST child job") {
+                        when {
+                            anyOf {
+                                expression {needBuild}
+                                triggeredBy 'UserIdCause'
+                            }
+                        }
+                        steps {
+                            script {
+                                echo "Triggering legacy test job: ${getTestJobPath(env.JOB_NAME)}"
+                                build(job: getTestJobPath(env.JOB_NAME))
                             }
                         }
                     }
