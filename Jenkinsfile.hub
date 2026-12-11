@@ -893,12 +893,22 @@ pipeline {
                             }
 
                             steps {
-                                dir("_ai4os-hub-qa") {
-                                    git branch: "master",
-                                        url: 'https://github.com/ai4os/ai4os-hub-qa'
-                                }
-                                withFolderProperties {
-                                    sh "./_ai4os-hub-qa/scripts/oscar_update.py"
+                                script {
+                                    // Report-only: any failure (fetching the QA script or
+                                    // the OSCAR update itself) must not fail the build.
+                                    // Catch and mark unstable so the module's own QA result
+                                    // is not masked by an infrastructure problem.
+                                    try {
+                                        dir("_ai4os-hub-qa") {
+                                            git branch: "master",
+                                                url: 'https://github.com/ai4os/ai4os-hub-qa'
+                                        }
+                                        withFolderProperties {
+                                            sh "./_ai4os-hub-qa/scripts/oscar_update.py"
+                                        }
+                                    } catch (Exception e) {
+                                        unstable("[WARNING] OSCAR update failed (report-only, build not failed): " + e.getMessage())
+                                    }
                                 }
                             }
                         }
@@ -929,7 +939,6 @@ pipeline {
                                         PROVENANCE_URL = stripTrailingSlash(env.AI4OS_PROVENANCE_URL)
                                     }
                                     PROVENANCE_REFRESH_URL = "${PROVENANCE_URL}/metadata"
-
                                     // We have to use "'" to avoid injection of credentials [1]
                                     // [1]: https://www.jenkins.io/doc/book/pipeline/jenkinsfile/#handling-credentials
 
@@ -962,7 +971,14 @@ pipeline {
                                         "}" +
                                         "\""
 
-                                    curlAndValidate(CURL_PROVENANCE_CALL, PROVENANCE_REFRESH_URL)
+                                    // Report-only: a Provenance refresh failure must not
+                                    // fail the build. curlAndValidate calls error() on a
+                                    // non-200/201 status, so catch it and mark unstable.
+                                    try {
+                                        curlAndValidate(CURL_PROVENANCE_CALL, PROVENANCE_REFRESH_URL)
+                                    } catch (Exception e) {
+                                        unstable("[WARNING] Provenance refresh failed (report-only, build not failed): " + e.getMessage())
+                                    }
                                 }
                             }
                         }
