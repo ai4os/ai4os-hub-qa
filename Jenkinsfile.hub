@@ -605,6 +605,7 @@ pipeline {
                             stages {
                                 stage('Zenodo: enable Github integration') {
                                     steps {
+                                        catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
                                         checkout scm
                                         script {
                                             withFolderProperties{
@@ -638,7 +639,8 @@ pipeline {
                                                         timeout: 30,
                                                         url: "${zenodo_api_url}user/github/repositories/${repoId}/enable"
                                         }
-                                    }
+                                    
+                                        }}
                                 }
 
                                 stage('Zenodo: trigger webhook on first integration') {
@@ -646,6 +648,7 @@ pipeline {
                                         expression {needZenodoRetrigger}
                                     }
                                     steps {
+                                        catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
                                         checkout scm
                                         script {
                                             withFolderProperties{
@@ -702,11 +705,13 @@ pipeline {
                                                             validResponseCodes: "202,409"
                                             }
                                         }
-                                    }
+                                    
+                                        }}
                                 }
 
                                 stage('Zenodo: get Zenodo DOI') {
                                     steps {
+                                        catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
                                         checkout scm
                                         script {
                                             withFolderProperties{
@@ -731,7 +736,8 @@ pipeline {
                                                 echo "No Zenodo record found for query '${query}'. Skipping DOI update."
                                             }
                                         }
-                                    }
+                                    
+                                        }}
                                 }
 
                                 stage('Zenodo: update metadata files with Zenodo DOI') {
@@ -745,6 +751,7 @@ pipeline {
                                         GITHUB_TOKEN = credentials('github-ai4os-hub')
                                     }
                                     steps {
+                                        catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
                                         script {
                                             // Checkout the repository
                                             checkout scm
@@ -832,7 +839,8 @@ pipeline {
                                                 echo "Zenodo DOI in metadata is already up-to-date (${existing_zenodoDoi} (existing) vs. ${zenodoDoi} (found)). Skipping branch/PR creation."
                                             }
                                         }
-                                    }
+                                    
+                                        }}
                                 }
                             }
                         }
