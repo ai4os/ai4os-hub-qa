@@ -1,0 +1,1041 @@
+// vim: filetype=groovy
+
+/** Return the given URL with any trailing slash removed. */
+def stripTrailingSlash(String url) {
+    return url.endsWith('/') ? url[0..-2] : url
+}
+
+/**
+ * Return the matching AI4OS-Hub-TEST child job path for the current
+ * multibranch job. The old JePL convention was
+ * /AI4OS-Hub-TEST/<repo>/<branch>; we keep using it until every module
+ * declares a [testenv:hub-ci] tox env and can run inline (see
+ * docs/module-tests.md in ai4os/ai4os-hub-qa).
+ */
+def getTestJobPath(String jobName) {
+    def jobPath = jobName.tokenize('/')
+    if (jobPath.size() < 2) {
+        error("Unexpected JOB_NAME format: ${jobName}")
+    }
+    return "/AI4OS-Hub-TEST/${jobPath.drop(1).join('/')}"
+}
+
+@NonCPS
+def normalizeRepoUrl(String url) {
+    def normalized = url.trim().toLowerCase()
+    normalized = normalized.replaceAll(/\/+$/, '')
+    normalized = normalized.replaceAll(/\.git$/, '')
+    return normalized
+}
+
+/** Return true if repoUrl is listed (exact match) as a submodule url in the given .gitmodules content. */
+@NonCPS
+def isHubModule(String gitmodules, String repoUrl) {
+    def target = normalizeRepoUrl(repoUrl)
+    return gitmodules.readLines().any { line ->
+        def parts = line.split('=', 2)
+        // parts.size() == 2 short-circuits before parts[1] is accessed, so the
+        // index access is safe despite the heuristic false positive (S5443).
+        parts.size() == 2 && parts[0].trim() == 'url' && normalizeRepoUrl(parts[1]) == target // NOSONAR
+    }
+}
+
+/**
+ * Return the parent DOI of the first Zenodo record (search API hits) whose
+ * related identifiers point to repoUrl, as created by the Zenodo GitHub
+ * integration (e.g. https://github.com/<org>/<repo>/tree/<tag>), or null.
+ */
+@NonCPS
+def findZenodoParentDoi(hits, String repoUrl) {
+    def target = normalizeRepoUrl(repoUrl)
+    for (hit in (hits instanceof List ? hits : [])) {
+        def parentDoi = hit?.links?.parent_doi
+        def related = hit?.metadata?.related_identifiers
+        if (!(parentDoi instanceof String) || !(related instanceof List)) {
+            continue
+        }
+        for (rel in related) {
+            def identifier = normalizeRepoUrl(String.valueOf(rel?.identifier))
+            if (identifier == target || identifier.startsWith(target + "/")) {
+                return parentDoi
+            }
+        }
+    }
+    return null
+}
+
+/**
+ * Execute a pre-built curl command and validate the HTTP response status.
+ * Errors the build if the status code is not 200 or 201.
+ * NOTE: curlCmd must be constructed with single-quoted credential references
+ * to prevent unsafe Groovy interpolation of secrets into the shell command.
+ */
+def curlAndValidate(String curlCmd, String endpoint) {
+    def response = sh(returnStdout: true, script: curlCmd).trim()
+    def statusCode = sh(returnStdout: true, script: "echo '${response}' |grep HTTP | awk '{print \$2}'").trim().toInteger()
+    if (statusCode != 200 && statusCode != 201) {
+        error("Returned status code = ${statusCode} when calling ${endpoint}")
+    }
+}
+
+
+def projectConfig
+
+pipeline {
+    agent {
+        label 'docker'
+    }
+
+    environment {
+        // Remove .git from the GIT_URL link
+        REPO_URL = "${env.GIT_URL.endsWith(".git") ? env.GIT_URL[0..-5] : env.GIT_URL}"
+        REPO_NAME = "${REPO_URL.tokenize('/')[-1]}"
+        // Get list of AI4OS Hub repositories from "modules-catalog/.gitmodules"
+        MODULES_CATALOG_URL = "https://raw.githubusercontent.com/ai4os-hub/modules-catalog/master/.gitmodules"
+        MODULES = sh (returnStdout: true, script: "curl -s ${MODULES_CATALOG_URL}").trim()
+        METADATA_FILE = "ai4-metadata.yml"
+        // CI_IMAGE is NOT set here: variables from this block cannot be
+        // overridden later from a script, so the 'Resolve CI image' stage
+        // below sets env.CI_IMAGE instead (folder property or :latest).
+    }
+
+    stages {
+        // Folder Properties plugin variables are not injected as env vars;
+        // read CI_IMAGE the same way as AI4OS_REGISTRY. Unset -> default
+        // :latest, so a half-baked staging image never affects module jobs.
+        stage('Resolve CI image') {
+            steps {
+                script {
+                    def ciImage = null
+                    withFolderProperties {
+                        ciImage = env.CI_IMAGE
+                    }
+                    if (ciImage) {
+                        echo "Using CI image from folder properties: ${ciImage}"
+                    } else {
+                        ciImage = 'ai4oshub/ai4os-hub-qa-ci:latest'
+                        echo "No CI_IMAGE folder property; using default ${ciImage}"
+                    }
+                    // Set it on env (outside withFolderProperties) so every
+                    // later 'agent { docker { image "${env.CI_IMAGE}" } }' sees it.
+                    env.CI_IMAGE = ciImage
+                }
+            }
+        }
+
+        // All stages that only apply to AI4OS Hub modules (repositories
+        // listed in modules-catalog/.gitmodules). The QA repo's own
+        // master/staging jobs skip this whole block. Inner stages keep
+        // their own finer-grained 'when' conditions (branch, needBuild, PR).
+        stage('Module QA (hub modules only)') {
+            when {
+                expression {isHubModule(env.MODULES, env.REPO_URL)}
+            }
+
+            stages {
+
+                stage('Metadata: AI4OS QA stage') {
+                    parallel {
+
+                        stage('Metadata: metadata V2 validation (YAML)') {
+                            agent {
+                                docker {
+                                    image "${env.CI_IMAGE}"
+                                    // Force re-pull so a rebuilt image (same tag,
+                                    // new digest) is not served from the agent's
+                                    // local Docker cache.
+                                    alwaysPull true
+                                }
+                            }
+                            steps {
+                                script {
+                                    if (!fileExists(env.METADATA_FILE)) {
+                                        error("${env.METADATA_FILE} file not found in the repository")
+                                    }
+                                }
+                                script {
+                                    sh "ai4-metadata validate --metadata-version 2.0.0 ${env.METADATA_FILE}"
+                                }
+                            }
+                        }
+
+                        stage("Metadata: license validation") {
+                            steps {
+                                script {
+                                    // Check if LICENSE file is present in the repository
+                                    if (!fileExists("LICENSE")) {
+                                        error("LICENSE file not found in the repository")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                stage("Check: if only metadata files have changed") {
+                    steps {
+                        script {
+                            // Check if only metadata files have been changed
+
+                            // Get the list of changed files. We need to check if the
+                            // change only affects metadata files but not only with
+                            // previous commit, but with previos successful commit
+                            // See https://github.com/ai4os/ai4os-hub-qa/issues/16
+                            // If GIT_PREVIOUS_SUCCESSFUL_COMMIT fails
+                            // (e.g. First time build, commits were rewritten by user),
+                            // we fallback to last commit
+
+                            needBuild = true
+                            changedFiles = ""
+
+                            try {
+                                changedFiles = sh (returnStdout: true, script: "git diff --name-only HEAD ${env.GIT_PREVIOUS_SUCCESSFUL_COMMIT}").trim()
+                            } catch (Exception exa) {
+                                println("[WARNING] Exception: " + exa.toString())
+                                println("[INFO] Considering changes only in the last commit..")
+                                try {
+                                    changedFiles = sh (returnStdout: true, script: "git diff --name-only HEAD^ HEAD").trim()
+                                } catch (Exception exb) {
+                                    println("[WARNING] Exception: " + exb.toString())
+                                    // check if we deal with the initial commit / first commit
+                                    repoCommits = sh (returnStdout: true, script: "git rev-list HEAD --count").trim()
+                                    if (repoCommits.toInteger() == 1) {
+                                        println("============================ [WARNING] ============================")
+                                        println(" It seems this is your FIRST / INITIAL commit")
+                                        println(" We run only basic tests. Please, consider further updating the code")
+                                        println("============================ [WARNING] ============================")
+                                        changedFiles = ""
+                                        needBuild = false
+                                    }
+                                }
+                            }
+
+                            // we need to check here if the change only affects any of the metadata files, but not the code
+                            // we can't use "git diff --name-only HEAD^ HEAD" as it will return all files changed in the commit
+                            // we need to check if the metadata files are present in the list of changed files
+
+                            // Check if metadata files are present in the list of changed files
+                            if (changedFiles.contains(env.METADATA_FILE)) {
+                                // Convert to an array and pop items
+                                changedFiles = changedFiles.tokenize()
+                                changedFiles.removeAll([env.METADATA_FILE])
+                                // now check if the list is empty
+                                if (changedFiles.size() == 0) {
+                                    needBuild = false
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Module tests and the EVERSE resqui indicators are independent
+                // (resqui only reads the repository on GitHub), so run them in
+                // parallel to cut wall-clock time. A 'parallel' block must live
+                // inside a stage's 'stages' section, so wrap both in a stage.
+                stage('Tests & quality indicators') {
+                    parallel {
+
+                    // New (target) test path: run the module's own [testenv:hub-ci]
+                    // tox env inline in the CI image. If the module has not been
+                    // migrated yet (no tox.ini or no [testenv:hub-ci] section) the
+                    // stage warns (unstable) and skips, so the build is not failed
+                    // by the absence of the new convention during the transition.
+                    // Once every module declares [testenv:hub-ci] this stage is the
+                    // only test stage and the legacy one below is retired.
+                    stage("Tests: hub-ci") {
+                        when {
+                            anyOf {
+                                expression {needBuild}
+                                triggeredBy 'UserIdCause'
+                            }
+                        }
+                        agent {
+                            docker {
+                                image "${env.CI_IMAGE}"
+                                // Force re-pull so a rebuilt image (same tag,
+                                // new digest) is not served from the agent's
+                                // local Docker cache.
+                                alwaysPull true
+                            }
+                        }
+                        steps {
+                            script {
+                                checkout scm
+
+                                // --- Detect the hub-ci tox env ---
+                                if (!fileExists("tox.ini")) {
+                                    unstable("No tox.ini found: this module has not been migrated to the hub-ci tox convention yet. " +
+                                             "Skipping inline tests; the legacy AI4OS-Hub-TEST child job runs in parallel. " +
+                                             "See docs/module-tests.md in ai4os/ai4os-hub-qa to migrate (add a [testenv:hub-ci] env).")
+                                    return
+                                }
+
+                                def hasHubCi = sh(script: "grep -c '^\\[testenv:hub-ci\\]' tox.ini || true",
+                                                   returnStdout: true).trim() == "1"
+                                if (!hasHubCi) {
+                                    unstable("tox.ini has no [testenv:hub-ci]: this module has not been migrated to the hub-ci tox convention yet. " +
+                                             "Skipping inline tests; the legacy AI4OS-Hub-TEST child job runs in parallel. " +
+                                             "See docs/module-tests.md in ai4os/ai4os-hub-qa to migrate (add a [testenv:hub-ci] env).")
+                                    return
+                                }
+
+                                // Migrated module: the stage fails if tox fails
+                                // (the module declares a hub-ci env, so tests must pass).
+                                echo "Module declares [testenv:hub-ci]; running 'tox -e hub-ci' inline."
+                                sh "tox -e hub-ci"
+                            }
+                        }
+                        post {
+                            always {
+                                script {
+                                    // Publish reports only if the module produced them.
+                                    // allowMissing: true keeps the stage green when a
+                                    // report is absent (e.g. the env skips coverage).
+                                    if (fileExists("flake8.log")) {
+                                        recordIssues(enabledForFailure: false,
+                                                     tools: [flake8(pattern: 'flake8.log',
+                                                             name: 'PEP8 report',
+                                                             id: "flake8_pylint")])
+                                    }
+                                    if (fileExists("htmlcov/index.html")) {
+                                        publishHTML(allowMissing: true,
+                                                 alwaysLinkToLastBuild: false,
+                                                 keepAll: true,
+                                                 reportDir: "htmlcov",
+                                                 reportFiles: 'index.html',
+                                                 reportName: 'Coverage report',
+                                                 reportTitles: '')
+                                    }
+                                    if (fileExists("bandit/index.html")) {
+                                        publishHTML(allowMissing: true,
+                                                 alwaysLinkToLastBuild: false,
+                                                 keepAll: true,
+                                                 reportDir: "bandit",
+                                                 reportFiles: 'index.html',
+                                                 reportName: 'Bandit report',
+                                                 reportTitles: '')
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Legacy (current) test path: trigger the JePL
+                    // AI4OS-Hub-TEST child job for every module during the
+                    // transition, in parallel with the hub-ci stage and resqui.
+                    // Retire this stage (and the AI4OS-Hub-TEST folder) once
+                    // every module declares a [testenv:hub-ci] env.
+                    stage("Tests: legacy AI4OS-Hub-TEST child job") {
+                        when {
+                            anyOf {
+                                expression {needBuild}
+                                triggeredBy 'UserIdCause'
+                            }
+                        }
+                        steps {
+                            script {
+                                echo "Triggering legacy test job: ${getTestJobPath(env.JOB_NAME)}"
+                                build(job: getTestJobPath(env.JOB_NAME))
+                            }
+                        }
+                    }
+
+                    // EVERSE software quality indicators via resqui (report-only).
+                    // Port of BiodataAnalysisGroup/eosc-arena-software-quality-action
+                    // (scripts/run-resqui.sh): resqui is preinstalled in the CI image
+                    // (Dockerfile.ci, pinned to the action's resqui-version) and is
+                    // run from the module checkout, like the action, so the built
+                    // commit is assessed. Config: the module's own .resqui.json if
+                    // present (the action's 'config' input), else this repo's
+                    // resqui/default.json (the action's bundled default). Never fails
+                    // the build: results are in the console and the archived
+                    // resqui-report/resqui_summary.{json,md}.
+                    stage('Quality: resqui indicators') {
+                        options {
+                            timeout(time: 30, unit: 'MINUTES')
+                        }
+                        when {
+                            not {
+                                changeRequest()  // plugins resolve the repo on GitHub; skip PRs
+                            }
+                        }
+                        // Plain node agent: the docker socket's group id can differ
+                        // between agents, so it is read on the node first and the
+                        // CI container is then started by hand with that group.
+                        agent {
+                            label 'docker'
+                        }
+                        environment {
+                            // Username/password credential: credentials() sets
+                            // GITHUB_TOKEN to "user:password"; the token itself is
+                            // in GITHUB_TOKEN_PSW.
+                            GITHUB_TOKEN = credentials('github-ai4os-hub')
+                        }
+                        steps {
+                            script {
+                                // resqui's RSFC and Scorecard plugins drive the agent's
+                                // Docker daemon from inside the CI container: mount the
+                                // socket and add the socket's group so the container
+                                // user (Jenkins' uid:gid) may use it.
+                                def dockerGid = sh(returnStdout: true,
+                                                   script: 'stat -c %g /var/run/docker.sock').trim()
+                                def ciImage = docker.image(env.CI_IMAGE)
+                                // Force re-pull so a rebuilt image (same tag, new digest)
+                                // is not served from the agent's local Docker cache.
+                                ciImage.pull()
+                                ciImage.inside("-v /var/run/docker.sock:/var/run/docker.sock --group-add ${dockerGid}") {
+                                checkout scm
+
+                                // Default indicator set (the action's configurations/default.json)
+                                dir("_ai4os-hub-qa") {
+                                    git branch: 'staging',
+                                        url: 'https://github.com/ai4os/ai4os-hub-qa'
+                                }
+                                def resquiConfig = fileExists('.resqui.json') ?
+                                    "${env.WORKSPACE}/.resqui.json" :
+                                    "${env.WORKSPACE}/_ai4os-hub-qa/resqui/default.json"
+                                echo "resqui configuration: ${resquiConfig}"
+
+                                // Docker-outside-of-Docker: RSFC writes its report to a
+                                // temp dir that resqui bind-mounts into the RSFC
+                                // container. The mount source is resolved by the agent's
+                                // daemon on the HOST, so a temp dir under the CI
+                                // container's private /tmp ends up as an empty host dir
+                                // and resqui reports "RSFC did not generate the expected
+                                // assessment file" for every RSFC indicator. Keep the
+                                // temp dirs in the workspace, which docker.inside()
+                                // mounts at the same path on the host and in the
+                                // container.
+                                def resquiTmp = "${env.WORKSPACE}/.resqui-tmp"
+
+                                // Report-only: no --fail-on, the exit code only warns.
+                                def rc = withEnv(["RESQUI_CONFIG=${resquiConfig}",
+                                                  "TMPDIR=${resquiTmp}"]) {
+                                    // Single-quoted: the token is expanded by the shell,
+                                    // never interpolated by Groovy.
+                                    sh(script: '''
+                                        mkdir -p "$TMPDIR" resqui-report
+                                        resqui -c "$RESQUI_CONFIG" \
+                                               -o resqui-report/resqui_summary.json \
+                                               --md resqui-report/resqui_summary.md \
+                                               -t "$GITHUB_TOKEN_PSW"
+                                    ''', returnStatus: true)
+                                }
+                                sh "rm -rf '${resquiTmp}' || true"
+                                if (rc != 0) {
+                                    echo "[WARNING] resqui exited with code ${rc}; see the console and resqui-report/ (report-only, build not failed)"
+                                }
+
+                                archiveArtifacts(artifacts: 'resqui-report/*',
+                                                 allowEmptyArchive: true)
+                                } // end ciImage.inside
+                            }
+                        }
+                    } // end stage('Quality: resqui indicators')
+
+                    } // end parallel
+                } // end stage('Tests & quality indicators')
+
+                stage("Docker: build and delivery stage") {
+                    when {
+                        anyOf {
+                            branch 'cicd'
+                            branch 'main'
+                            branch 'master'
+                            branch 'test'
+                            branch 'dev'
+                            branch 'release/*'
+                        }
+                        anyOf {
+                            expression {needBuild}
+                            triggeredBy 'UserIdCause'
+                        }
+                    }
+
+                    stages {
+                        stage("Docker: variable initialization") {
+                            environment {
+                                AI4OS_REGISTRY_CREDENTIALS = credentials('AIOS-registry-credentials')
+                            }
+                            steps {
+                                script {
+                                    withFolderProperties{
+                                        docker_registry = env.AI4OS_REGISTRY
+                                        docker_repository = env.AI4OS_REGISTRY_REPOSITORY
+                                    }
+                                    docker_ids = []
+
+                                    docker_registry_credentials = env.AI4OS_REGISTRY_CREDENTIALS
+
+                                    // Check here if variables exist
+                                }
+                            }
+                        }
+
+                        stage('Docker: images build') {
+                            steps {
+                                checkout scm
+
+                                script {
+                                    // define docker tag depending on the branch/release
+                                    if ( env.BRANCH_NAME.startsWith("release/") ) {
+                                        docker_tag = env.BRANCH_NAME.drop(8)
+                                    }
+                                    else if ( env.BRANCH_NAME in ['master', 'main'] ) {
+                                        docker_tag = "latest"
+                                    }
+                                    else {
+                                        docker_tag = env.BRANCH_NAME
+                                    }
+                                    docker_tag = docker_tag.toLowerCase()
+
+                                    image_name = env.REPO_NAME
+                                    // get docker image name from ai4-metadata.yml
+                                    //meta = readYAML file: env.METADATA_FILE
+                                    //image_name = meta["links"]["docker_image"].split("/")[1]
+
+                                    // use preconfigured in Jenkins docker_repository
+                                    // XXX may confuse users? (e.g. expect xyz/myimage, but we push to ai4hub/myimage)
+                                    image = docker_repository + "/" + image_name + ":" + docker_tag
+
+                                    // build docker images
+                                    // by default we expect Dockerfile name and location in the git repo root
+                                    def dockerfile = "Dockerfile"
+                                    def base_cpu_tag = ""
+                                    def base_gpu_tag = ""
+                                    def build_cpu_tag = false
+                                    def build_gpu_tag = false
+                                    // try to load constants if defined in user's repository ($jenkinsconstants_file has to be in the repo root)
+                                    jenkinsconstants_file = "JenkinsConstants.groovy"
+                                    try {
+                                        def constants = load jenkinsconstants_file
+                                        // $jenkinsconstants_file may have all constants or only "dockefile" or only both base_cpu|gpu_tag:
+                                        try {
+                                            dockerfile = constants.dockerfile
+                                        } catch (e) {}
+                                        // let's define that if used, both "base_cpu_tag" && "base_gpu_tag" are required:
+                                        try {
+                                            base_cpu_tag = constants.base_cpu_tag
+                                        } catch (e) {}
+                                        try {
+                                            base_gpu_tag = constants.base_gpu_tag
+                                        } catch (e) {}
+                                        if (!base_cpu_tag && !base_gpu_tag) {
+                                            throw new Exception("Neither \"base_cpu_tag\" nor \"base_gpu_tag\" is defined. Using default tag from ${dockerfile}")
+                                        }
+                                        if (!base_cpu_tag || !base_gpu_tag) {
+                                            throw new Exception("Check ${jenkinsconstants_file}: If separate tags for CPU and GPU are needed, both \"base_cpu_tag\" and \"base_gpu_tag\" are required!")
+                                        }
+                                        // if no Exception so far, allow building "-cpu" and "-gpu" versions
+                                        build_cpu_tag = true
+                                        build_gpu_tag = true
+                                    } catch (err) {
+                                        // if $jenkinsconstants_file not found or one of base_cpu|gpu_tag is not defined or none of them, build docker image with default params
+                                        println("[WARNING] Exception: ${err}")
+                                        println("[INFO] Using default parameters for Docker image building. Using ${env.BRANCH_NAME} branch")
+                                        image_id = docker.build(image,
+                                                                "--no-cache --force-rm --build-arg branch=${env.BRANCH_NAME} -f ${dockerfile} .")
+                                    }
+                                    // build "-cpu" image, if configured
+                                    if (build_cpu_tag) {
+                                        image_id = docker.build(image,
+                                                                "--no-cache --force-rm --build-arg branch=${env.BRANCH_NAME} --build-arg tag=${base_cpu_tag} -f ${dockerfile} .")
+                                        // define additional docker_tag_cpu to mark it as "cpu" version
+                                        docker_tag_cpu = (docker_tag == "latest") ? "cpu" : (docker_tag + "-cpu")
+                                        image_cpu = docker_repository + "/" + image_name + ":" + docker_tag_cpu
+                                        sh "docker tag ${image} ${image_cpu}"
+                                        docker_ids.add(image_cpu)
+                                    }
+
+                                    // check that in the built image (cpu or default), DEEPaaS API starts as expected
+                                    // EXCLUDE "cicd" branch
+                                    // do it with only "cpu|default" image:
+                                    // a) can stop before proceeding with "gpu" version b) "gpu" may fail without GPU hardware anyway
+                                    if (env.BRANCH_NAME != 'cicd') {
+                                        sh "rm -rf ai4os-hub-check-artifact"
+                                        sh "git clone https://github.com/ai4os/ai4os-hub-check-artifact"
+                                        sh "bash ai4os-hub-check-artifact/check-artifact ${image}"
+                                        sh "rm -rf ai4os-hub-check-artifact"
+                                    }
+
+                                    docker_ids.add(image)
+
+                                    // finally, build "-gpu" image, if configured
+                                    if (build_gpu_tag) {
+                                        // define additional docker_tag_gpu to mark "gpu" version
+                                        docker_tag_gpu = (docker_tag == "latest") ? "gpu" : (docker_tag + "-gpu")
+                                        image = docker_repository + "/" + image_name + ":" + docker_tag_gpu
+                                        image_id = docker.build(image,
+                                                                "--no-cache --force-rm --build-arg branch=${env.BRANCH_NAME} --build-arg tag=${base_gpu_tag} -f ${dockerfile} .")
+                                        docker_ids.add(image)
+                                    }
+
+                                }
+                            }
+                        }
+
+                        stage('Docker: delivery to registry') {
+                            when {
+                                expression {docker_ids.size() > 0}
+                            }
+                            steps {
+                                script {
+                                    // The image build is the quality gate (it must pass).
+                                    // The push to the registry is best-effort: a network
+                                    // glitch or a transient registry outage must not fail
+                                    // the build. Catch and mark unstable so the failure is
+                                    // visible without masking the module's QA result.
+                                    try {
+                                        docker.withRegistry(docker_registry, docker_registry_credentials) {
+                                            docker_ids.each {
+                                                docker.image(it).push()
+                                            }
+                                        }
+                                    } catch (Exception e) {
+                                        unstable("[WARNING] Docker delivery to registry failed (build not failed): " + e.getMessage())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                stage('Post-build tasks') {
+                    parallel {
+
+                        stage('Zenodo: integration stage') {
+                            options {
+                                timeout(time: 10, unit: 'MINUTES')
+                            }
+                            environment {
+                                ZENODO_TOKEN = credentials('zenodo')
+                            }
+
+                            stages {
+                                stage('Zenodo: enable Github integration') {
+                                    steps {
+                                        catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
+                                        checkout scm
+                                        script {
+                                            withFolderProperties{
+                                                zenodo_api_url = env.ZENODO_API_URL
+                                                zenodo_community = env.ZENODO_COMMUNITY
+                                            }
+                                            github_api_url = env.REPO_URL.replace("github.com", "api.github.com/repos")
+                                            // Get repository ID from GitHub API
+                                            repoId = sh (returnStdout: true, script: "curl -s --max-time 10 ${github_api_url} | jq '.id'").trim()
+                                            // Get webhook URL form GitHub API
+                                            response = httpRequest authentication: 'github-ai4os-hub',
+                                                       httpMode: 'GET',
+                                                       timeout: 30,
+                                                       url: "${github_api_url}/hooks"
+
+                                            content = readJSON text: response.content
+
+                                            for (entry in content) {
+                                                if (entry.config.url.startsWith(zenodo_api_url)) {
+                                                    println("Zenodo webhook already enabled")
+                                                    // needZenodoRetrigger stays false; return early to skip enabling
+                                                    needZenodoRetrigger = false
+                                                    return
+                                                }
+                                            }
+
+                                            needZenodoRetrigger = true
+                                            // Otherwise, enable Zenodo integration
+                                            httpRequest customHeaders: [[name: 'Authorization', value: 'Bearer ' + env.ZENODO_TOKEN]],
+                                                        httpMode: 'POST',
+                                                        timeout: 30,
+                                                        url: "${zenodo_api_url}user/github/repositories/${repoId}/enable"
+                                        }
+                                    
+                                        }}
+                                }
+
+                                stage('Zenodo: trigger webhook on first integration') {
+                                    when {
+                                        expression {needZenodoRetrigger}
+                                    }
+                                    steps {
+                                        catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
+                                        checkout scm
+                                        script {
+                                            withFolderProperties{
+                                                zenodo_api_url = env.ZENODO_API_URL
+                                                zenodo_community = env.ZENODO_COMMUNITY
+                                            }
+
+                                            // Get webhook URL form GitHub API
+                                            response = httpRequest authentication: 'github-ai4os-hub',
+                                                       httpMode: 'GET',
+                                                       timeout: 30,
+                                                       url: "${github_api_url}/hooks"
+
+                                            content = readJSON text: response.content
+
+                                            for (entry in content) {
+                                                if (entry.config.url.startsWith(zenodo_api_url)) {
+                                                    println("Zenodo webhook enabled")
+                                                    hookUrl = entry.config.url
+                                                }
+                                            }
+                                            // Now, retrigger all releases to trigger Zenodo integration
+
+                                            repository = sh (returnStdout: true, script: "curl -s --max-time 10 ${github_api_url}").trim()
+
+                                            // Get all releases from GitHub API
+                                            releases = httpRequest authentication: 'github-ai4os-hub',
+                                                       httpMode: 'GET',
+                                                       timeout: 30,
+                                                       url: "${github_api_url}/releases"
+                                            releases = readJSON text: releases.content
+
+                                            // Uncomment this to retrigger all releases in reverse order,
+                                            // and comment the next line
+                                            // releases = releases.reverse()
+                                            // Sync only the last release (if any releases exist)
+                                            if (releases && releases.size() > 0) {
+                                                releases = [releases[0]]
+                                            } else {
+                                                // No releases found; nothing to retrigger
+                                                releases = []
+                                            }
+
+                                            for (release in releases) {
+                                                println("Retriggering release: ${release.tag_name}")
+                                                release = writeJSON returnText: true, json: release
+
+                                                requestBody = '{"action": "published", "release": ' + release + ', "repository": ' + repository + '}'
+                                                httpRequest httpMode: 'POST',
+                                                            acceptType: 'APPLICATION_JSON', contentType: 'APPLICATION_JSON',
+                                                            url: hookUrl,
+                                                            quiet: true,
+                                                            requestBody: requestBody,
+                                                            validResponseCodes: "202,409"
+                                            }
+                                        }
+                                    
+                                        }}
+                                }
+
+                                stage('Zenodo: get Zenodo DOI') {
+                                    steps {
+                                        catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
+                                        checkout scm
+                                        script {
+                                            withFolderProperties{
+                                                zenodo_api_url = env.ZENODO_API_URL
+                                                zenodo_community = env.ZENODO_COMMUNITY
+                                            }
+                                            query = "type:software%20AND ${env.REPO_URL}"
+                                            query = URLEncoder.encode(query, "UTF-8")
+
+                                            // Search for Zenodo record in Zenodo API
+                                            response = httpRequest customHeaders: [[name: 'Authorization', value: 'Bearer ' + env.ZENODO_TOKEN]],
+                                                       httpMode: 'GET',
+                                                       timeout: 30,
+                                                       url: "${zenodo_api_url}/records?size=1&q=${query}"
+                                            response = readJSON text: response.content
+
+                                            def hits = response?.hits?.hits
+                                            if (hits && hits.size() > 0 && hits[0]?.links?.parent_doi) {
+                                                zenodoDoi = hits[0].links.parent_doi
+                                                echo "Found Zenodo DOI: ${zenodoDoi}"
+                                            } else {
+                                                echo "No Zenodo record found for query '${query}'. Skipping DOI update."
+                                            }
+                                        }
+                                    
+                                        }}
+                                }
+
+                                stage('Zenodo: update metadata files with Zenodo DOI') {
+                                    when {
+                                        expression {zenodoDoi}
+                                        not {
+                                            changeRequest()  //PR should not produce another PR
+                                        }
+                                    }
+                                    environment {
+                                        GITHUB_TOKEN = credentials('github-ai4os-hub')
+                                    }
+                                    steps {
+                                        catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
+                                        script {
+                                            // Checkout the repository
+                                            checkout scm
+
+                                            // V2 metadata
+                                            meta = readYaml file: env.METADATA_FILE
+
+                                            if (meta["links"] == null) {
+                                                meta["links"] = [:]
+                                            }
+
+                                            // Check if zenodoDoi needs to be updated
+                                            // Update if: key not present, value is empty, or value differs from found zenodoDoi
+                                            existing_zenodoDoi = meta["links"]["zenodo_doi"]
+                                            needUpdate = false
+
+                                            if (existing_zenodoDoi == null || existing_zenodoDoi == "" || existing_zenodoDoi != zenodoDoi) {
+                                                needUpdate = true
+                                            }
+
+                                            if (needUpdate) {
+                                                // Do not open a duplicate DOI PR: if a previous run already
+                                                // opened an (unmerged) 'Add Zenodo DOI to metadata' PR for this
+                                                // repo, skip branch/PR creation. The branch name below is unique
+                                                // per build, so we match on the PR title instead.
+                                                def prTitle = "Add Zenodo DOI to metadata"
+                                                def openPrs = httpRequest authentication: 'github-ai4os-hub',
+                                                                          httpMode: 'GET',
+                                                                          timeout: 30,
+                                                                          url: "${github_api_url}/pulls?state=open&per_page=100"
+                                                openPrs = readJSON text: openPrs.content
+                                                def existingPr = null
+                                                for (p in (openPrs instanceof List ? openPrs : [])) {
+                                                    if (p?.title == prTitle) {
+                                                        existingPr = p
+                                                        break
+                                                    }
+                                                }
+                                                if (existingPr) {
+                                                    echo "An open Zenodo DOI PR already exists (#${existingPr.number}, head=${existingPr.head?.ref}); skipping duplicate PR creation."
+                                                } else {
+                                                // Create a new branch, using shell, append a random suffix based on BUILD_NUMBER + GIT_COMMIT
+                                                branchZenodoDoi = "zenodo-doi-${BUILD_NUMBER}-${env.GIT_COMMIT.take(7)}"
+                                                sh "git checkout -b ${branchZenodoDoi}"
+
+                                                // Setup git user
+                                                sh "git config --global user.email 'ai4eosc-support@listas.csic.es'"
+                                                sh "git config --global user.name 'AI4EOSC Jenkins user'"
+
+                                                // Update zenodoDoi in metadata
+                                                meta["links"]["zenodo_doi"] = zenodoDoi
+
+                                                // If metadata already contains a DOI, do not
+                                                // set it, as the user might have included it
+                                                // on their own.
+                                                if (!meta.containsKey("doi")) {
+                                                    def zenodoParts = zenodoDoi.split("/")
+                                                    meta["doi"] = zenodoParts[zenodoParts.length - 2] + "/" + zenodoParts[zenodoParts.length - 1]
+                                                }
+
+                                                writeYaml file: env.METADATA_FILE, data: meta, overwrite: true, prettyPrint: 4
+                                                sh "git add ${env.METADATA_FILE}"
+
+                                                sh "git diff --cached --quiet || git commit -m 'Add Zenodo DOI to metadata file(s)'"
+
+                                                // Push the changes to the repository
+                                                withCredentials([
+                                                    gitUsernamePassword(credentialsId: 'github-ai4os-hub', gitToolName: 'git-tool')]) {
+                                                        sh "git push origin ${branchZenodoDoi}"
+                                                }
+
+                                                // Get default branch for repo
+                                                response = httpRequest authentication: 'github-ai4os-hub',
+                                                           httpMode: 'GET',
+                                                           timeout: 30,
+                                                           url: "${github_api_url}"
+                                                response = readJSON text: response.content
+                                                defaultBranch = response["default_branch"]
+
+                                                // Now, create a PR using GitHub API
+                                                prBody = "This is an automated change.\\n\\nThis pull request includes the Zenodo DOI in the metadata file(s). The obtained Zenodo DOI is ${zenodoDoi}, please verify that this DOI corresponds to your repository, carefully review the changes and, if they are correct, merge the PR."
+                                                prTitle = "Add Zenodo DOI to metadata"
+                                                prHead = "${branchZenodoDoi}"
+                                                pr = """{
+                                                    "title": "${prTitle}",
+                                                    "head": "${prHead}",
+                                                    "base": "${defaultBranch}",
+                                                    "body": "${prBody}"
+                                                }"""
+
+                                                // create a PR
+                                                try {
+                                                    response = httpRequest authentication: 'github-ai4os-hub',
+                                                            httpMode: 'POST',
+                                                            timeout: 30,
+                                                            url: "${github_api_url}/pulls",
+                                                            contentType: 'APPLICATION_JSON',
+                                                            requestBody: pr
+
+                                                    println("PR created: ${response.content}")
+                                                } catch (err) {
+                                                    unstable("PR request failed: ${err}")  //if PR fails, mark the stage and build as "unstable"
+                                                }
+                                                }  // end else (no existing open DOI PR)
+                                            } else {
+                                                echo "Zenodo DOI in metadata is already up-to-date (${existing_zenodoDoi} (existing) vs. ${zenodoDoi} (found)). Skipping branch/PR creation."
+                                            }
+                                        }
+                                    
+                                        }}
+                                }
+                            }
+                        }
+
+                        stage("Catalog: trigger cache refresh") {
+                            options {
+                                timeout(time: 5, unit: 'MINUTES')
+                            }
+                            when {
+                                anyOf {
+                                    branch 'main'
+                                    branch 'master'
+                                    branch 'release/*'
+                                    triggeredBy 'UserIdCause'
+                                }
+                            }
+                            environment {
+                                // AI4OS-PAPI-refresh-secret has to be set in Jenkins
+                                AI4OS_PAPI_SECRET = credentials('AI4OS-PAPI-refresh-secret')
+                            }
+                            steps {
+                                script {
+                                    // build PAPI route to refresh the module
+                                    withFolderProperties {
+                                        // retrieve PAPI_URL and remove trailing slash "/" (AI4OS_PAPI_URL is set in Jenkins)
+                                        AI4OS_PAPI_URL = stripTrailingSlash(env.AI4OS_PAPI_URL)
+                                    }
+                                    PAPI_REFRESH_URL = "${AI4OS_PAPI_URL}/v1/catalog/modules/refresh?item_name=${env.REPO_NAME}"
+                                    // have to use "'" to avoid injection of credentials
+                                    // see https://www.jenkins.io/doc/book/pipeline/jenkinsfile/#handling-credentials
+                                    CURL_PAPI_CALL = "curl -si --max-time 30 -X PUT ${PAPI_REFRESH_URL} -H 'accept: application/json' " +
+                                        '-H "Authorization: Bearer $AI4OS_PAPI_SECRET"'
+                                    curlAndValidate(CURL_PAPI_CALL, PAPI_REFRESH_URL)
+                                }
+                            }
+                        }
+
+                        stage('OSCAR: update services') {
+                            options {
+                                timeout(time: 15, unit: 'MINUTES')
+                            }
+                            when {
+                                not {
+                                    changeRequest()  // don't trigger OSCAR update from PR
+                                }                
+                            }
+                            agent {
+                                docker {
+                                    image "${env.CI_IMAGE}"
+                                    // Force re-pull so a rebuilt image (same tag,
+                                    // new digest) is not served from the agent's
+                                    // local Docker cache.
+                                    alwaysPull true
+                                }
+                            }
+                            environment {
+                                OSCAR_SERVICE_TOKEN = credentials('oscar-service-token')
+                            }
+
+                            steps {
+                                script {
+                                    // Report-only: any failure (fetching the QA script or
+                                    // the OSCAR update itself) must not fail the build.
+                                    // Catch and mark unstable so the module's own QA result
+                                    // is not masked by an infrastructure problem.
+                                    try {
+                                        dir("_ai4os-hub-qa") {
+                                            git branch: "master",
+                                                url: 'https://github.com/ai4os/ai4os-hub-qa'
+                                        }
+                                        withFolderProperties {
+                                            sh "./_ai4os-hub-qa/scripts/oscar_update.py"
+                                        }
+                                    } catch (Exception e) {
+                                        unstable("[WARNING] OSCAR update failed (report-only, build not failed): " + e.getMessage())
+                                    }
+                                }
+                            }
+                        }
+
+                        stage("Provenance: update database") {
+                            options {
+                                timeout(time: 5, unit: 'MINUTES')
+                            }
+                            when {
+                                anyOf {
+                                    branch 'main'
+                                    branch 'master'
+                                    branch 'release/*'
+                                    triggeredBy 'UserIdCause'
+                                }
+                            }
+                            environment {
+                                // Credentials have to be set in Jenkins
+                                PROVENANCE_TOKEN = credentials('provenance-token')
+                                MLFLOW = credentials('mlflow-readonly')
+                            }
+                            steps {
+                                script {
+
+                                    // build PROVENANCE route to refresh the module
+                                    withFolderProperties {
+                                        // retrieve PROVENANCE_URL and remove trailing slash "/"
+                                        PROVENANCE_URL = stripTrailingSlash(env.AI4OS_PROVENANCE_URL)
+                                    }
+                                    PROVENANCE_REFRESH_URL = "${PROVENANCE_URL}/metadata"
+                                    // We have to use "'" to avoid injection of credentials [1]
+                                    // [1]: https://www.jenkins.io/doc/book/pipeline/jenkinsfile/#handling-credentials
+
+                                    // In order for variable expansion to happen in bash, the string has
+                                    // to be enclosed in double quotes. So to be able to expand MLFLOW_PSW
+                                    // we have to wrap data with double quotes (--data "...").
+                                    // But JSON also needs double quotes, so we have to escape them.
+                                    // That's why the data section looks a bit funky with the \\\"
+                                    CURL_PROVENANCE_CALL = "curl -i --max-time 30 " +
+                                        "-X POST '${PROVENANCE_REFRESH_URL}' " +
+                                        '-H "X-API-KEY: $PROVENANCE_TOKEN" ' +
+                                        "-H 'Content-Type: application/json' " +
+                                        "--data \"" +
+                                        "{" +
+                                        "    \\\"sources\\\": {" +
+                                        "      \\\"applicationId\\\": \\\"${env.REPO_NAME}\\\"," +
+                                        "      \\\"jenkinsWorkflow\\\": {" +
+                                        "         \\\"name\\\": \\\"${env.REPO_NAME}\\\"," +
+                                        "         \\\"group\\\": \\\"AI4OS-hub\\\"," +
+                                        "         \\\"branch\\\": \\\"${env.BRANCH_NAME}\\\"," +
+                                        "         \\\"build\\\": ${env.BUILD_NUMBER}" +
+                                        "      }" +
+                                        "    }," +
+                                        "    \\\"credentials\\\": {" +
+                                        "      \\\"mlflow\\\": {" +
+                                        "         \\\"username\\\": \\\"${env.MLFLOW_USR}\\\"," +
+                                        "         \\\"password\\\": \\\"" + '$MLFLOW_PSW' + "\\\"" +
+                                        "      }" +
+                                        "    }" +
+                                        "}" +
+                                        "\""
+
+                                    // Report-only: a Provenance refresh failure must not
+                                    // fail the build. curlAndValidate calls error() on a
+                                    // non-200/201 status, so catch it and mark unstable.
+                                    try {
+                                        curlAndValidate(CURL_PROVENANCE_CALL, PROVENANCE_REFRESH_URL)
+                                    } catch (Exception e) {
+                                        unstable("[WARNING] Provenance refresh failed (report-only, build not failed): " + e.getMessage())
+                                    }
+                                }
+                            }
+                        }
+
+                    } // end parallel
+                } // end stage('Post-build tasks')
+            } // end nested stages
+        } // end stage('Module QA (hub modules only)')
+
+    }
+    post {
+        // Clean after build
+        always {
+            cleanWs(cleanWhenNotBuilt: false,
+                    deleteDirs: true,
+                    disableDeferredWipeout: true,
+                    notFailBuild: true,
+                    patterns: [[pattern: '.gitignore', type: 'INCLUDE'],
+                               [pattern: '.propsfile', type: 'EXCLUDE']])
+        }
+    }
+}
