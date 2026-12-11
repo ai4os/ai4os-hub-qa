@@ -580,10 +580,19 @@ pipeline {
                             }
                             steps {
                                 script {
-                                    docker.withRegistry(docker_registry, docker_registry_credentials) {
-                                        docker_ids.each {
-                                            docker.image(it).push()
+                                    // The image build is the quality gate (it must pass).
+                                    // The push to the registry is best-effort: a network
+                                    // glitch or a transient registry outage must not fail
+                                    // the build. Catch and mark unstable so the failure is
+                                    // visible without masking the module's QA result.
+                                    try {
+                                        docker.withRegistry(docker_registry, docker_registry_credentials) {
+                                            docker_ids.each {
+                                                docker.image(it).push()
+                                            }
                                         }
+                                    } catch (Exception e) {
+                                        unstable("[WARNING] Docker delivery to registry failed (build not failed): " + e.getMessage())
                                     }
                                 }
                             }
@@ -773,6 +782,26 @@ pipeline {
                                             }
 
                                             if (needUpdate) {
+                                                // Do not open a duplicate DOI PR: if a previous run already
+                                                // opened an (unmerged) 'Add Zenodo DOI to metadata' PR for this
+                                                // repo, skip branch/PR creation. The branch name below is unique
+                                                // per build, so we match on the PR title instead.
+                                                def prTitle = "Add Zenodo DOI to metadata"
+                                                def openPrs = httpRequest authentication: 'github-ai4os-hub',
+                                                                          httpMode: 'GET',
+                                                                          timeout: 30,
+                                                                          url: "${github_api_url}/pulls?state=open&per_page=100"
+                                                openPrs = readJSON text: openPrs.content
+                                                def existingPr = null
+                                                for (p in (openPrs instanceof List ? openPrs : [])) {
+                                                    if (p?.title == prTitle) {
+                                                        existingPr = p
+                                                        break
+                                                    }
+                                                }
+                                                if (existingPr) {
+                                                    echo "An open Zenodo DOI PR already exists (#${existingPr.number}, head=${existingPr.head?.ref}); skipping duplicate PR creation."
+                                                } else {
                                                 // Create a new branch, using shell, append a random suffix based on BUILD_NUMBER + GIT_COMMIT
                                                 branchZenodoDoi = "zenodo-doi-${BUILD_NUMBER}-${env.GIT_COMMIT.take(7)}"
                                                 sh "git checkout -b ${branchZenodoDoi}"
@@ -835,6 +864,7 @@ pipeline {
                                                 } catch (err) {
                                                     unstable("PR request failed: ${err}")  //if PR fails, mark the stage and build as "unstable"
                                                 }
+                                                }  // end else (no existing open DOI PR)
                                             } else {
                                                 echo "Zenodo DOI in metadata is already up-to-date (${existing_zenodoDoi} (existing) vs. ${zenodoDoi} (found)). Skipping branch/PR creation."
                                             }
