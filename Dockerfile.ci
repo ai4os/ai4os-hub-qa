@@ -15,15 +15,10 @@ RUN apt-get update \
         build-essential \
         ca-certificates \
         curl \
-        docker-cli \
         git \
         jq \
         wget \
     && rm -rf /var/lib/apt/lists/*
-
-# docker-cli (client only) lets the resqui stage drive the agent's Docker
-# daemon (its RSFC and OpenSSF Scorecard plugins docker-run their tool
-# images). The stage mounts /var/run/docker.sock; see Jenkinsfile.hub.
 
 # QA toolchain for the module 'hub-ci' tox convention (docs/module-tests.md):
 # unpinned tox (>=4) on purpose - modules must not pin an old major.
@@ -42,12 +37,23 @@ RUN pip install --no-cache-dir \
 # Stage-specific tools:
 # - ai4-metadata: 'Metadata: metadata V2 validation' stage
 # - oscar-python / liboidcagent: 'OSCAR: update services' stage
-# - resqui: 'Quality: resqui indicators' stage (EVERSE indicators, pinned)
+# - resqui: 'Quality: resqui indicators' stage (EVERSE indicators, pinned);
+#   uv is what resqui install-tools uses for RSFC (below)
 RUN pip install --no-cache-dir \
         ai4-metadata \
         oscar-python \
         liboidcagent \
-        'git+https://github.com/BiodataAnalysisGroup/QualityPipelines.git@v0.2.0+biodata.2'
+        uv \
+        'git+https://github.com/BiodataAnalysisGroup/QualityPipelines.git@v0.3.0+biodata.5'
+
+# resqui's tools (RSFC, OpenSSF Scorecard, Gitleaks), installed at the versions
+# resqui pins and run directly, so the resqui stage needs no Docker daemon or
+# socket. RSFC gets its own Python 3.12 under the prefix (it needs <3.13);
+# Scorecard and Gitleaks are release binaries checked against their checksums.
+RUN resqui install-tools -C eosc-arena --prefix /opt/resqui-tools
+ENV RESQUI_RSFC_BIN=/opt/resqui-tools/bin/rsfc \
+    RESQUI_SCORECARD_BIN=/opt/resqui-tools/bin/scorecard \
+    RESQUI_GITLEAKS_BIN=/opt/resqui-tools/bin/gitleaks
 
 # Default command, keep the container working
 CMD ["/usr/bin/tail", "-f", "/dev/null"]
